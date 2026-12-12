@@ -56,7 +56,7 @@ mkdir -p "$dist_dir"
 # contrib/ holds the single copy of each service file; packages install to /usr/bin.
 service_dir=$(mktemp -d "${TMPDIR:-/tmp}/zsnap-service.XXXXXX")
 trap 'rm -rf "$service_dir"' 0 HUP INT TERM
-for file in zsnap.service zsnap.openrc zsnap.periodic; do
+for file in zsnap.service zsnap-health.service zsnap.openrc zsnap.periodic; do
   sed 's|/usr/local/sbin/zsnap|/usr/bin/zsnap|' "contrib/$file" > "$service_dir/$file"
 done
 export PACKAGE_SERVICE_DIR="$service_dir"

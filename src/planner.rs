@@ -24,6 +24,8 @@ pub struct SnapshotAction {
     pub pool: String,
     pub dataset: String,
     pub recursive: bool,
+    /// Number of descendants in the live inventory for a recursive target.
+    pub descendants: usize,
     pub names: Vec<String>,
     pub kinds: Vec<SnapshotKind>,
     #[serde(skip)]
@@ -35,6 +37,9 @@ pub struct PruneAction {
     pub pool: String,
     pub dataset: String,
     pub names: Vec<String>,
+    #[serde(skip)]
+    pub guids: BTreeMap<String, u64>,
+    pub zero_retention: Vec<SnapshotKind>,
     #[serde(skip)]
     pub policy: Policy,
 }
@@ -50,6 +55,9 @@ pub struct ProtectedSnapshot {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Plan {
+    pub missing_datasets: Vec<String>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
     pub snapshots: Vec<SnapshotAction>,
     pub prunes: Vec<PruneAction>,
     pub deferred_prune_datasets: Vec<String>,
@@ -71,7 +79,10 @@ impl Plan {
     }
 
     pub fn snapshot_count(&self) -> usize {
-        self.snapshots.iter().map(|action| action.names.len()).sum()
+        self.snapshots
+            .iter()
+            .map(|action| action.names.len() * (1 + action.descendants))
+            .sum()
     }
 
     pub fn prune_count(&self) -> usize {
@@ -94,7 +105,18 @@ impl Plan {
 }
 
 pub fn resolve_datasets(config: &Config, inventory: &Inventory) -> Result<Vec<ResolvedDataset>> {
-    let mut sections: Vec<_> = config.datasets.iter().collect();
+    resolve_sections(config, inventory, config.datasets.keys())
+}
+
+pub(crate) fn resolve_sections<'a>(
+    config: &Config,
+    inventory: &Inventory,
+    roots: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<ResolvedDataset>> {
+    let mut sections: Vec<_> = roots
+        .into_iter()
+        .map(|root| (root, &config.datasets[root]))
+        .collect();
     sections.sort_by(|(left, _), (right, _)| {
         dataset_depth(left)
             .cmp(&dataset_depth(right))
@@ -113,19 +135,17 @@ pub fn resolve_datasets(config: &Config, inventory: &Inventory) -> Result<Vec<Re
         let base = resolved.get(root).map(|entry| &entry.policy);
         let policy = config.effective_policy(root, base)?;
         let prefix = format!("{root}/");
-        let descendants: Vec<_> = inventory
-            .datasets
-            .iter()
-            .filter(|name| name.starts_with(&prefix))
-            .cloned()
-            .collect();
-
         let mut targets = match section.recursive {
             Recursion::None => vec![root.clone()],
             Recursion::Children | Recursion::Zfs => {
-                let mut values = Vec::with_capacity(descendants.len() + 1);
-                values.push(root.clone());
-                values.extend(descendants);
+                let mut values = vec![root.clone()];
+                values.extend(
+                    inventory
+                        .datasets
+                        .range(prefix.clone()..)
+                        .take_while(|name| name.starts_with(&prefix))
+                        .cloned(),
+                );
                 values
             }
         };
@@ -169,23 +189,32 @@ pub fn build_plan(
     }
 
     let timestamp = snapshot_timestamp(config.settings.timezone, now);
-    // Classify every snapshot name once; the loops below consult it per kind.
-    let kind_of: HashMap<&str, Option<SnapshotKind>> = inventory
-        .snapshots
-        .iter()
-        .map(|snapshot| {
-            (
-                snapshot.name.as_str(),
-                snapshot_kind(&config.settings.snapshot_prefix, &snapshot.name),
-            )
-        })
-        .collect();
+    let mut kind_of = HashMap::new();
     let mut plan = Plan::default();
     for dataset in datasets {
-        let snapshots = by_dataset
-            .get(dataset.name.as_str())
-            .cloned()
-            .unwrap_or_default();
+        let mut classes: BTreeMap<SnapshotKind, Vec<&Snapshot>> = BTreeMap::new();
+        let mut skewed = BTreeSet::new();
+        for snapshot in by_dataset.remove(dataset.name.as_str()).unwrap_or_default() {
+            if snapshot.nonstandard_marker {
+                plan.warnings.push(format!(
+                    "{}@{} has a nonstandard ownership marker, excluded from pruning",
+                    dataset.name, snapshot.name
+                ));
+            }
+            let Some(kind) = *kind_of
+                .entry(snapshot.name.as_str())
+                .or_insert_with(|| snapshot_kind(&config.settings.snapshot_prefix, &snapshot.name))
+            else {
+                continue;
+            };
+            if snapshot.created > now.timestamp() + CLOCK_TOLERANCE {
+                if skewed.insert(kind) {
+                    plan.errors.push(format!("{}@{} has a future creation time, suspending {kind} pruning on this dataset", dataset.name, snapshot.name));
+                }
+                continue;
+            }
+            classes.entry(kind).or_default().push(snapshot);
+        }
         if dataset.policy.autosnap
             && !matches!(
                 dataset.snapshot_strategy,
@@ -198,9 +227,10 @@ pub fn build_plan(
                 if dataset.policy.retention(kind) == 0 {
                     continue;
                 }
-                let newest = snapshots
-                    .iter()
-                    .filter(|snapshot| kind_of[snapshot.name.as_str()] == Some(kind))
+                let newest = classes
+                    .get(&kind)
+                    .into_iter()
+                    .flatten()
                     .map(|snapshot| snapshot.created)
                     .max();
                 if snapshot_due(kind, &dataset.policy, newest, now, config.settings.timezone)? {
@@ -214,10 +244,22 @@ pub fn build_plan(
                 }
             }
             if !names.is_empty() {
+                let recursive = dataset.snapshot_strategy == SnapshotStrategy::RecursiveRoot;
+                let descendants = if recursive {
+                    let prefix = format!("{}/", dataset.name);
+                    inventory
+                        .datasets
+                        .range(prefix.clone()..)
+                        .take_while(|name| name.starts_with(&prefix))
+                        .count()
+                } else {
+                    0
+                };
                 plan.snapshots.push(SnapshotAction {
                     pool: dataset.pool.clone(),
                     dataset: dataset.name.clone(),
-                    recursive: dataset.snapshot_strategy == SnapshotStrategy::RecursiveRoot,
+                    recursive,
+                    descendants,
                     names,
                     kinds,
                     policy: dataset.policy.clone(),
@@ -243,18 +285,16 @@ pub fn build_plan(
             continue;
         }
 
-        let mut names = Vec::new();
-        for kind in SnapshotKind::ALL {
+        let mut guids = BTreeMap::new();
+        let mut zero_retention = Vec::new();
+        for (kind, snapshots) in classes {
+            if skewed.contains(&kind) {
+                continue;
+            }
             let keep = dataset.policy.retention(kind) as usize;
             let cutoff = now.timestamp()
                 - kind.approximate_period_seconds(dataset.policy.frequent_period) * keep as i64;
-            let managed: Vec<_> = snapshots
-                .iter()
-                .filter(|snapshot| {
-                    kind_of[snapshot.name.as_str()] == Some(kind) && snapshot.managed
-                })
-                .copied()
-                .collect();
+            let managed: Vec<_> = snapshots.into_iter().filter(|s| s.managed).collect();
             // Report a hold or clone only when it is what keeps an expired snapshot
             // alive, not for every held snapshot still inside its retention window.
             if managed.len() > keep {
@@ -271,25 +311,21 @@ pub fn build_plan(
                     });
                 }
             }
-            let mut matching: Vec<_> = managed
-                .into_iter()
-                .filter(|snapshot| !snapshot.prune_protected())
-                .collect();
-            matching.sort_by_key(|snapshot| (snapshot.created, &snapshot.name));
-            let mut remaining = matching.len();
-            for snapshot in matching {
-                if remaining > keep && snapshot.created < cutoff {
-                    names.push(snapshot.name.clone());
-                    remaining -= 1;
-                }
+            let expired = expired_snapshots(managed, keep, cutoff);
+            if keep == 0 && !expired.is_empty() {
+                zero_retention.push(kind);
+            }
+            for snapshot in expired {
+                guids.insert(snapshot.name.clone(), snapshot.guid);
             }
         }
-        names.sort();
-        if !names.is_empty() {
+        if !guids.is_empty() {
             plan.prunes.push(PruneAction {
                 pool: dataset.pool.clone(),
                 dataset: dataset.name.clone(),
-                names,
+                names: guids.keys().cloned().collect(),
+                guids,
+                zero_retention,
                 policy: dataset.policy.clone(),
             });
         }
@@ -303,6 +339,60 @@ pub fn build_plan(
         (&left.pool, &left.dataset, &left.name).cmp(&(&right.pool, &right.dataset, &right.name))
     });
     Ok(plan)
+}
+
+pub const CLOCK_TOLERANCE: i64 = 60;
+
+fn expired_snapshots(mut managed: Vec<&Snapshot>, keep: usize, cutoff: i64) -> Vec<&Snapshot> {
+    managed.retain(|s| s.managed && !s.prune_protected());
+    if managed.len() <= keep {
+        return Vec::new();
+    }
+    managed.sort_unstable_by_key(|s| (s.created, &s.name));
+    managed.truncate(managed.len() - keep);
+    managed.retain(|s| s.created < cutoff);
+    managed
+}
+
+impl PruneAction {
+    pub(crate) fn revalidate(
+        &self,
+        names: &[String],
+        snapshots: &[Snapshot],
+        prefix: &str,
+        now: i64,
+    ) -> Result<()> {
+        let mut classes: BTreeMap<SnapshotKind, Vec<&Snapshot>> = BTreeMap::new();
+        for snapshot in snapshots {
+            if let Some(kind) = snapshot_kind(prefix, &snapshot.name) {
+                classes.entry(kind).or_default().push(snapshot);
+            }
+        }
+        let mut eligible = BTreeMap::new();
+        for (kind, entries) in classes {
+            if entries
+                .iter()
+                .any(|entry| entry.created > now + CLOCK_TOLERANCE)
+            {
+                continue;
+            }
+            let keep = self.policy.retention(kind) as usize;
+            let cutoff =
+                now - kind.approximate_period_seconds(self.policy.frequent_period) * keep as i64;
+            for snapshot in expired_snapshots(entries, keep, cutoff) {
+                eligible.insert(&snapshot.name, snapshot.guid);
+            }
+        }
+        for name in names {
+            if !self.guids.contains_key(name) || eligible.get(name) != self.guids.get(name) {
+                bail!(
+                    "{}@{name} changed, disappeared or is no longer eligible for pruning",
+                    self.dataset
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn snapshot_timestamp(timezone: ScheduleTimezone, now: DateTime<Utc>) -> String {
@@ -361,7 +451,7 @@ fn snapshot_due(
     Ok(newest.is_none_or(|created| created < preferred.timestamp()))
 }
 
-fn most_recent_preferred(
+pub fn most_recent_preferred(
     kind: SnapshotKind,
     policy: &Policy,
     now: DateTime<Utc>,
@@ -586,6 +676,7 @@ mod tests {
         datasets.insert(
             "tank/data".to_owned(),
             DatasetConfig {
+                optional: false,
                 use_templates: vec!["production".to_owned()],
                 recursive: Recursion::Children,
                 process_children_only: false,
@@ -642,6 +733,8 @@ mod tests {
         let mut inventory = test_inventory();
         let now = Utc.with_ymd_and_hms(2026, 8, 27, 12, 10, 0).unwrap();
         inventory.snapshots.push(Snapshot {
+            guid: 1,
+            nonstandard_marker: false,
             dataset: "tank/data".to_owned(),
             name: "autosnap_2026-08-27_12:05:00_hourly".to_owned(),
             created: Utc
@@ -706,6 +799,8 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 8, 27, 12, 10, 0).unwrap();
         for (hours_ago, hour) in [(5, 5), (4, 6), (3, 7), (1, 9)] {
             inventory.snapshots.push(Snapshot {
+                guid: 1,
+                nonstandard_marker: false,
                 dataset: "tank/data".to_owned(),
                 name: format!("autosnap_2026-08-27_{hour:02}:00:00_hourly"),
                 created: (now - Duration::hours(hours_ago)).timestamp(),
@@ -726,6 +821,8 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 8, 27, 12, 10, 0).unwrap();
         for (hours_ago, hour) in [(10, 2), (9, 3), (8, 4)] {
             inventory.snapshots.push(Snapshot {
+                guid: 1,
+                nonstandard_marker: false,
                 dataset: "tank/data".to_owned(),
                 name: format!("autosnap_2026-08-27_{hour:02}:00:00_hourly"),
                 created: (now - Duration::hours(hours_ago)).timestamp(),
@@ -746,6 +843,8 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 8, 27, 12, 10, 0).unwrap();
         for (hours_ago, hour) in [(8, 4), (7, 5), (1, 11)] {
             inventory.snapshots.push(Snapshot {
+                guid: 1,
+                nonstandard_marker: false,
                 dataset: "tank/data".to_owned(),
                 name: format!("autosnap_2026-08-27_{hour:02}:00:00_hourly"),
                 created: (now - Duration::hours(hours_ago)).timestamp(),
@@ -755,6 +854,8 @@ mod tests {
             });
         }
         inventory.snapshots.push(Snapshot {
+            guid: 1,
+            nonstandard_marker: false,
             dataset: "tank/data".to_owned(),
             name: "autosnap_2026-08-27_02:00:00_hourly".to_owned(),
             created: (now - Duration::hours(10)).timestamp(),
@@ -763,6 +864,8 @@ mod tests {
             has_clones: false,
         });
         inventory.snapshots.push(Snapshot {
+            guid: 1,
+            nonstandard_marker: false,
             dataset: "tank/data".to_owned(),
             name: "autosnap_2026-08-27_03:00:00_hourly".to_owned(),
             created: (now - Duration::hours(9)).timestamp(),
@@ -933,6 +1036,8 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 8, 27, 12, 10, 0).unwrap();
         for (hours_ago, hour) in [(5, 7), (4, 8), (3, 9), (1, 11)] {
             inventory.snapshots.push(Snapshot {
+                guid: 1,
+                nonstandard_marker: false,
                 dataset: "tank/data/db".to_owned(),
                 name: format!("autosnap_2026-08-27_{hour:02}:10:00_hourly"),
                 created: (now - Duration::hours(hours_ago)).timestamp(),
@@ -967,6 +1072,8 @@ mod tests {
         for (minutes_ago, user_holds) in [(30, 1), (90, 0), (150, 0), (210, 0)] {
             let created = now - Duration::minutes(minutes_ago);
             inventory.snapshots.push(Snapshot {
+                guid: 1,
+                nonstandard_marker: false,
                 dataset: "tank/data".to_owned(),
                 name: format!("autosnap_{}_hourly", created.format("%Y-%m-%d_%H:%M:%S")),
                 created: created.timestamp(),

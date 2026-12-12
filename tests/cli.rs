@@ -222,7 +222,7 @@ fn status_refreshes_atomically_then_reads_without_querying_zfs() {
         r#"#!/bin/sh
 case "$*" in
   *filesystem,volume*) printf 'tank\t-\ntank/data\t-\ntank/data/vm\t-\n' ;;
-  *snapshot*) printf 'tank/data@autosnap_hourly\t100\tyes\t0\t-\ntank/data@manual\t90\t-\t0\t-\n' ;;
+  *snapshot*) printf 'tank/data@autosnap_hourly\t100\tyes\t0\t-\t13\ntank/data@manual\t90\t-\t0\t-\t12\n' ;;
   *) exit 64 ;;
 esac
 "#,
@@ -847,7 +847,7 @@ case "$1" in
   list)
     case "$*" in
       *filesystem,volume*) printf 'tank\t-\ntank/data\tyes\n' ;;
-      *snapshot*) printf 'tank/data@autosnap_2020-01-01_00:00:00_hourly\t1577836800\tyes\t0\t-\n' ;;
+      *snapshot*) printf 'tank/data@autosnap_2020-01-01_00:00:00_hourly\t1577836800\tyes\t0\t-\t13\n' ;;
     esac ;;
   snapshot|destroy) printf '%s\n' "$*" >> '{}' ;;
 esac
@@ -877,4 +877,340 @@ fn calls_for(path: &std::path::Path, command: &str) -> usize {
         .lines()
         .filter(|line| line.starts_with(command))
         .count()
+}
+
+fn run_cli(config: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_zsnap"))
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+const FAILURE_ONLY: &str = r#"
+[notifications]
+fail_on_error=true
+[[notifications.webhooks]]
+name="mock"
+kind="discord"
+url_env="ZSNAP_FIXTURE_UNSET_D37D0A2"
+"#;
+
+#[test]
+fn missing_coverage_preserves_cache_and_alerts_but_optional_is_explicit() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let cfg = fake_host(path, LISTING_ZFS, &format!("{FAILURE_ONLY}\n[tank/data]\n"));
+    fs::write(path.join("webhooks.env"), "MALFORMED").unwrap();
+    assert!(
+        run_cli(&cfg, &["run"]).status.success(),
+        "no failure hook should be selected"
+    );
+    fs::remove_file(path.join("webhooks.env")).unwrap();
+    let cache = path.join("zsnap.cache");
+    let beat = path.join("zsnap.cache.last-run");
+    let saved = fs::read(&cache).unwrap();
+    let heartbeat = fs::read(&beat).unwrap();
+    let missing = "#!/bin/sh\necho \"cannot open 'tank/data': no such pool\" >&2; exit 1\n";
+    write_executable(&path.join("zfs"), missing);
+    let output = run_cli(&cfg, &["run", "--json"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("NOTIFICATION ERROR [discord:mock"));
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["missing_datasets"], serde_json::json!(["tank/data"]));
+    assert!(!json["errors"].as_array().unwrap().is_empty());
+    assert!(!run_cli(&cfg, &["status", "--refresh"]).status.success());
+    assert_eq!(fs::read(cache).unwrap(), saved);
+    assert_eq!(fs::read(beat).unwrap(), heartbeat);
+    let cfg = fake_host(path, missing, "[tank/data]\noptional=true\n");
+    assert!(run_cli(&cfg, &["run"]).status.success());
+    assert!(run_cli(&cfg, &["check", "--probe"]).status.success());
+    assert!(run_cli(&cfg, &["health"]).status.success());
+}
+
+#[test]
+fn healthy_pool_finishes_before_other_pool_discovery_returns() {
+    let directory = tempdir().unwrap();
+    let calls = directory.path().join("calls");
+    let cfg = fake_host(
+        directory.path(),
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+  list*broken*) i=0; while [ ! -f '{calls}' ] && [ "$i" -lt 100 ]; do sleep 0.01; i=$((i+1)); done
+    test -f '{calls}' && echo 'simulated I/O error' >&2; exit 1 ;;
+  list*filesystem*) printf 'tank\t-\n' ;;
+  list*) exit 0 ;;
+  snapshot*) echo "$*" >>'{calls}' ;;
+esac
+"#,
+            calls = calls.display()
+        ),
+        "[broken]\n[tank]\ndaily=0\nmonthly=0\n",
+    );
+    let out = run_cli(&cfg, &["run", "--json"]);
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["snapshots_created"], 1);
+    assert!(
+        report["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("simulated I/O error")
+    );
+    assert_eq!(calls_for(&calls, "snapshot"), 1);
+}
+
+#[test]
+fn prune_rechecks_identity_marker_protection_and_retention_after_hook() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let calls = path.join("destroy");
+    let hook = path.join("hook");
+    let cfg = fake_host(
+        path,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  list) case "$*" in
+      *filesystem*) printf 'tank\t-\n' ;;
+      *) printf 'tank@autosnap_2020-01-01_00:00:00_hourly\t100\tyes\t0\t-\t10\ntank@autosnap_2020-01-02_00:00:00_hourly\t200\tyes\t0\t-\t11\n' ;;
+    esac ;;
+  get) cat '{}' ;;
+  destroy) echo "$*" >> '{}' ;;
+esac
+"#,
+            path.join("properties").display(),
+            calls.display()
+        ),
+        &format!(
+            "[tank]\nautosnap=false\nhourly=1\npre_pruning_script=[\"{}\"]\n",
+            hook.display()
+        ),
+    );
+    for (marker, source, holds, clones, guid, survivor, allow) in [
+        ("-", "-", 0, "-", 10, true, false),
+        ("yes", "inherited from tank", 0, "-", 10, true, false),
+        ("yes", "local", 0, "-", 12, true, false),
+        ("yes", "local", 1, "-", 10, true, false),
+        ("yes", "local", 0, "tank/clone", 10, true, false),
+        ("yes", "local", 0, "-", 10, false, false),
+        ("true", "local", 0, "-", 10, true, false),
+        ("yes", "received", 0, "-", 10, true, true),
+        ("yes", "local", 0, "-", 10, true, true),
+    ] {
+        let mut rows = String::new();
+        for day in 1..=if survivor { 2 } else { 1 } {
+            let name = format!("tank@autosnap_2020-01-{day:02}_00:00:00_hourly");
+            let (m, s, h, c, g) = if day == 1 {
+                (marker, source, holds, clones, guid)
+            } else {
+                ("yes", "local", 0, "-", 11)
+            };
+            rows.push_str(&format!("{name}\tcreation\t{day}00\t-\n{name}\torg.zsnap:managed\t{m}\t{s}\n{name}\tuserrefs\t{h}\t-\n{name}\tclones\t{c}\t-\n{name}\tguid\t{g}\t-\n"));
+        }
+        write_executable(
+            &hook,
+            &format!(
+                "#!/bin/sh\ncat > '{}' <<'EOF'\n{rows}EOF\n",
+                path.join("properties").display()
+            ),
+        );
+        let out = run_cli(&cfg, &["prune"]);
+        assert_eq!(out.status.success(), allow, "{out:?}");
+        assert_eq!(calls.exists(), allow);
+        if allow {
+            fs::remove_file(&calls).unwrap();
+        }
+        fs::remove_file(path.join("properties")).unwrap();
+    }
+}
+
+#[test]
+fn each_prune_batch_rechecks_the_surviving_recovery_points() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let calls = path.join("calls");
+    let cfg = fake_host(
+        path,
+        &format!(
+            r#"#!/bin/sh
+calls='{}'
+case "$*" in
+  list*filesystem*) printf 'tank\t-\n' ;;
+  list*) for i in 1 2 3; do
+    printf 'tank@autosnap_2020-01-0%s_00:00:00_hourly\t%s00\tyes\t0\t-\t%s\n' "$i" "$i" "$i"
+  done ;;
+  get*)
+    # Between batches another process also removed the newest snapshot.
+    days="1 2 3"
+    if [ -e "$calls" ]; then days=2; fi
+    echo get >> "$calls"
+    for i in $days; do
+      name=tank@autosnap_2020-01-0${{i}}_00:00:00_hourly
+      printf '%s\tcreation\t%s00\t-\n%s\torg.zsnap:managed\tyes\tlocal\n%s\tuserrefs\t0\t-\n%s\tclones\t-\t-\n%s\tguid\t%s\t-\n' "$name" "$i" "$name" "$name" "$name" "$name" "$i"
+    done ;;
+  destroy*) echo "$*" >> "$calls" ;;
+esac
+"#,
+            calls.display()
+        ),
+        "prune_batch_size=1\n[tank]\nautosnap=false\nhourly=1\n",
+    );
+    let out = run_cli(&cfg, &["prune", "--json"]);
+    assert!(!out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["snapshots_pruned"], 1);
+    assert!(
+        result["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("no longer eligible")
+    );
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        "get\ndestroy tank@autosnap_2020-01-01_00:00:00_hourly\nget\n"
+    );
+}
+
+#[test]
+fn clock_skew_does_not_suppress_creation_or_allow_pruning() {
+    let directory = tempdir().unwrap();
+    let cfg = fake_host(
+        directory.path(),
+        r#"#!/bin/sh
+case "$*" in
+  *filesystem*) printf 'tank\t-\n' ;;
+  *snapshot*) printf 'tank@autosnap_2020-01-01_00:00:00_hourly\t100\tyes\t0\t-\t10\ntank@autosnap_2099-01-01_00:00:00_hourly\t4070908800\tyes\t0\t-\t11\n' ;;
+esac
+"#,
+        "[tank]\nhourly=1\ndaily=0\nmonthly=0\n",
+    );
+    let out = run_cli(&cfg, &["plan", "--json"]);
+    assert!(!out.status.success());
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["prunes"], serde_json::json!([]));
+    assert_eq!(plan["snapshots"][0]["kinds"], serde_json::json!(["hourly"]));
+    assert!(plan["errors"][0].as_str().unwrap().contains("future"));
+}
+
+#[test]
+fn invalid_inherited_calendar_date_alerts_without_touching_zfs() {
+    let directory = tempdir().unwrap();
+    let cfg = fake_host(
+        directory.path(),
+        "#!/bin/sh\nexit 64\n",
+        &format!(
+            "{FAILURE_ONLY}\n[tank]\nrecursive=true\nyearly_mon=4\n[tank/data]\nyearly_mday=31\n"
+        ),
+    );
+    for args in [&["check"][..], &["check", "--probe"], &["run"]] {
+        let out = run_cli(&cfg, args);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("invalid yearly schedule date"), "{err}");
+        assert_eq!(
+            err.contains("NOTIFICATION ERROR [discord:mock"),
+            args == ["run"]
+        );
+    }
+}
+
+#[test]
+fn timeout_runs_thaw_once_without_further_pool_work() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let calls = path.join("calls");
+    let script = format!(
+        "#!/bin/sh\necho \"$1\" >> '{}'\nif [ \"$1\" = snapshot ]; then exec sleep 60; fi\n",
+        calls.display()
+    );
+    let hook = path.join("hook");
+    write_executable(&hook, &script);
+    let cfg = fake_host(
+        path,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+ list) case "$*" in *filesystem*) printf 'tank\t-\n' ;; esac ;;
+ *) exec '{}' "$@" ;;
+esac
+"#,
+            hook.display()
+        ),
+        &format!(
+            "zfs_timeout=1\n[tank]\npre_snapshot_script=[\"{0}\",\"freeze\"]\npost_snapshot_script=[\"{0}\",\"thaw\"]\n",
+            hook.display()
+        ),
+    );
+    let out = run_cli(&cfg, &["run"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        "freeze\nsnapshot\nthaw\n"
+    );
+}
+
+#[test]
+fn health_uses_independent_heartbeat_and_every_recursive_child() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let cfg = fake_host(
+        path,
+        LISTING_ZFS,
+        "[tank]\nrecursive=\"zfs\"\nhourly=1\ndaily=0\nmonthly=0\n",
+    );
+    let run = run_cli(&cfg, &["run", "--json"]);
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["snapshots_created"], 2);
+    let stamp = path.join("zsnap.cache.last-run");
+    let beat = fs::read(&stamp).unwrap();
+    assert!(run_cli(&cfg, &["status", "--refresh"]).status.success());
+    assert_eq!(fs::read(&stamp).unwrap(), beat);
+    let listing = |child: bool| {
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+ *filesystem*) printf 'tank\t-\ntank/data\t-\n' ;;
+ *snapshot*) printf 'tank@autosnap_2025-01-01_00:00:00_hourly\t%s\tyes\t0\t-\t1\n' "$(date +%s)"
+ {} ;;
+esac
+"#,
+            if child {
+                r#"printf 'tank/data@autosnap_2025-01-01_00:00:00_hourly\t%s\tyes\t0\t-\t2\n' "$(date +%s)""#
+            } else {
+                ""
+            }
+        )
+    };
+    write_executable(&path.join("zfs"), &listing(false));
+    let failed = run_cli(&cfg, &["health", "--json"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("tank/data has no hourly"));
+    write_executable(&path.join("zfs"), &listing(true));
+    let passed = run_cli(&cfg, &["health", "--json"]);
+    assert!(passed.status.success(), "{passed:?}");
+    let report: Value = serde_json::from_slice(&passed.stdout).unwrap();
+    assert_eq!(report["coverage"].as_array().unwrap().len(), 2);
+    fs::write(&stamp, "\"2020-01-01T00:00:00Z\"").unwrap();
+    let stale = run_cli(&cfg, &["health", "--json"]);
+    assert!(!stale.status.success());
+    let report: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(report["last_successful_run"], "2020-01-01T00:00:00Z");
+    assert!(
+        report["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("health window")
+    );
+    let notify = path.join("monitor.toml");
+    fs::write(&notify, format!("version=1\n{FAILURE_ONLY}")).unwrap();
+    fs::remove_file(&cfg).unwrap();
+    let missing = run_cli(
+        &cfg,
+        &["health", "--notify-config", notify.to_str().unwrap()],
+    );
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("NOTIFICATION ERROR [discord:mock"));
 }

@@ -9,12 +9,13 @@ use chrono::{Local, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use zsnap::config::{Config, ScheduleTimezone};
-use zsnap::executor::{ExecutionReport, execute};
+use zsnap::executor::ExecutionReport;
 use zsnap::lock::RunLock;
 use zsnap::migration::convert_sanoid;
 use zsnap::notification::{self, DeliveryEvent, Notice, NoticeField, NotificationReport};
-use zsnap::planner::{Plan, build_plan, resolve_datasets};
-use zsnap::status::StatusCache;
+use zsnap::planner::{Plan, resolve_datasets};
+use zsnap::run::{Run, by_pool};
+use zsnap::status::{StatusCache, state_path, write_json_atomic};
 use zsnap::zfs::Inventory;
 
 #[derive(Debug, Parser)]
@@ -75,6 +76,15 @@ enum Commands {
         #[arg(long)]
         probe: bool,
     },
+    /// Verify the last complete run and live snapshot freshness, alerting on failure.
+    Health {
+        /// Allowed delay in seconds for the run heartbeat and each schedule boundary.
+        #[arg(long, default_value_t = 2400)]
+        grace_seconds: u32,
+        /// Separate TOML notification configuration, usable even if the main file is missing.
+        #[arg(long)]
+        notify_config: Option<PathBuf>,
+    },
     /// Convert a Sanoid sanoid.conf into validated zsnap TOML without touching ZFS.
     MigrateSanoid {
         /// Sanoid configuration to read; it is never modified.
@@ -114,6 +124,7 @@ struct CheckOutput {
 
 #[derive(Debug)]
 struct RunSummary {
+    daily: Option<Notice>,
     snapshots_created: usize,
     snapshots_pruned: usize,
     snapshots_protected: usize,
@@ -151,6 +162,7 @@ impl std::error::Error for OperationsFailed {}
 
 #[derive(Serialize)]
 struct StatusOutput<'a> {
+    last_successful_run: Option<chrono::DateTime<Utc>>,
     source: &'a str,
     cache_file: String,
     status: &'a StatusCache,
@@ -175,18 +187,57 @@ fn main() -> Result<()> {
         config.notifications.validate()?;
         return notify_test(&config, message, cli.json, &webhook_environment_file);
     }
-    let config = Config::load(&cli.config)?;
+    let override_config = match &cli.command {
+        Commands::Health { notify_config, .. } => notify_config.as_deref(),
+        _ => None,
+    };
+    let mut config = match Config::read(&cli.config) {
+        Ok(config) => config,
+        Err(error) => {
+            if let Some(path) = override_config {
+                let monitor = Config::read(path)?;
+                monitor.notifications.validate()?;
+                let result = Err(anyhow!("could not read or parse {}", cli.config.display()));
+                let (_, notice) =
+                    run_notice("health", &monitor, &cli.config, Local::now(), 0.0, &result);
+                match notification::deliver_with_environment_file(
+                    &monitor.notifications,
+                    DeliveryEvent::Failure,
+                    &notice,
+                    &notification::environment_file_for_config(path),
+                ) {
+                    Ok(report) => print_notification_errors(&report),
+                    Err(err) => eprintln!("NOTIFICATION ERROR: {err:#}"),
+                }
+            }
+            return Err(error);
+        }
+    };
+    let validation = config.validate();
+    let webhook_environment_file = if let Some(path) = override_config {
+        config.notifications = Config::read(path)?.notifications;
+        notification::environment_file_for_config(path)
+    } else {
+        webhook_environment_file
+    };
+    config.notifications.validate()?;
     if let Commands::Check { probe } = &cli.command {
+        validation?;
         return check(&config, *probe, cli.json);
     }
     if let Commands::Status { refresh } = &cli.command {
+        validation?;
         return show_status(&config, *refresh, cli.json, cli.verbose);
     }
 
-    let notification_command = mutating_command(&cli.command);
+    let notification_command = notifying_command(&cli.command);
     let started_at = Local::now();
     let started = Instant::now();
-    let result = run_zfs_command(&cli, &config);
+    let valid_config = validation.is_ok();
+    let result = validation.and_then(|_| match cli.command {
+        Commands::Health { grace_seconds, .. } => health(&config, grace_seconds, cli.json),
+        _ => run_zfs_command(&cli, &config),
+    });
     let mut notification_error = None;
     if let Some(command) = notification_command {
         let (event, notice) = run_notice(
@@ -197,12 +248,31 @@ fn main() -> Result<()> {
             started.elapsed().as_secs_f64(),
             &result,
         );
-        match notification::deliver_with_environment_file(
-            &config.notifications,
-            event,
-            &notice,
-            &webhook_environment_file,
-        ) {
+        let delivery = if valid_config {
+            notification::deliver_run(
+                &config.notifications,
+                event,
+                &notice,
+                &webhook_environment_file,
+                &state_path(
+                    &config.settings.cache_file,
+                    &format!("notifications-{command}"),
+                ),
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|summary| summary.daily.as_ref()),
+            )
+        } else {
+            // An invalid configuration may have unusable or conflicting paths.
+            notification::deliver_with_environment_file(
+                &config.notifications,
+                event,
+                &notice,
+                &webhook_environment_file,
+            )
+        };
+        match delivery {
             Ok(report) => {
                 print_notification_errors(&report);
                 if !report.succeeded() {
@@ -236,7 +306,8 @@ fn run_zfs_command(cli: &Cli, config: &Config) -> Result<RunSummary> {
         Commands::Snapshot { dry_run } => (PlanScope::Snapshot, *dry_run, true),
         Commands::Prune { dry_run } => (PlanScope::Prune, *dry_run, true),
         Commands::Plan { scope } => (*scope, true, false),
-        Commands::Check { .. }
+        Commands::Health { .. }
+        | Commands::Check { .. }
         | Commands::Status { .. }
         | Commands::MigrateSanoid { .. }
         | Commands::NotifyTest { .. } => unreachable!(),
@@ -248,28 +319,36 @@ fn run_zfs_command(cli: &Cli, config: &Config) -> Result<RunSummary> {
     } else {
         None
     };
-    let inventory_started = Instant::now();
-    let inventory =
-        Inventory::discover(&config.settings, config.datasets.keys().map(String::as_str))?;
-    let inventory_elapsed = inventory_started.elapsed();
-    let warnings = missing_dataset_warnings(&inventory);
-    let resolved = resolve_datasets(config, &inventory)?;
-    let mut plan = build_plan(config, &inventory, &resolved, Utc::now())?;
-    filter_plan(&mut plan, scope);
+    let Run {
+        inventory,
+        inventory_elapsed,
+        plan,
+        mut report,
+    } = by_pool(config, execute_actions, dry_run, cli.verbose, |plan| {
+        filter_plan(plan, scope)
+    })?;
+    let warnings = plan.warnings.clone();
+    for warning in &warnings {
+        eprintln!("WARNING: {warning}");
+    }
 
     if !execute_actions {
         print_plan(&plan, cli.json)?;
+        if !plan.errors.is_empty() {
+            bail!("{}", plan.errors.join("\n"));
+        }
         return Ok(RunSummary {
+            daily: None,
             snapshots_created: 0,
             snapshots_pruned: 0,
             snapshots_protected: plan.protected_snapshot_count(),
-            pools: plan.pools().len(),
+            pools: inventory.pools.len(),
             warnings,
         });
     }
 
-    let mut report = execute(&plan, &config.settings, dry_run, cli.verbose)?;
     let core_elapsed = overall_started.elapsed();
+    let mut daily = None;
     if !dry_run && report.succeeded() {
         let cache = StatusCache::from_inventory(
             &inventory,
@@ -277,6 +356,14 @@ fn run_zfs_command(cli: &Cli, config: &Config) -> Result<RunSummary> {
             inventory_elapsed,
             Some(&plan),
         );
+        if matches!(cli.command, Commands::Run { .. })
+            && config.notifications.enabled
+            && config.notifications.webhooks.iter().any(|hook| {
+                hook.enabled && hook.events.contains(&zsnap::config::WebhookEvent::Daily)
+            })
+        {
+            daily = Some(daily_notice(config, &inventory, &plan, &cache));
+        }
         match cache.write_atomic(&config.settings.cache_file) {
             Ok(()) if cli.verbose => report.logs.push(format!(
                 "[status] updated reporting cache {}",
@@ -287,6 +374,14 @@ fn run_zfs_command(cli: &Cli, config: &Config) -> Result<RunSummary> {
                 "CACHE WARNING: failed to update {}: {error:#}",
                 config.settings.cache_file.display()
             ),
+        }
+        if matches!(cli.command, Commands::Run { .. })
+            && let Err(error) = write_json_atomic(
+                &state_path(&config.settings.cache_file, "last-run"),
+                &Utc::now(),
+            )
+        {
+            eprintln!("HEALTH WARNING: unable to record run time: {error:#}");
         }
     }
     if cli.verbose {
@@ -303,15 +398,16 @@ fn run_zfs_command(cli: &Cli, config: &Config) -> Result<RunSummary> {
             snapshots_planned: plan.snapshot_count(),
             snapshots_pruned: report.snapshots_pruned,
             prunes_planned: plan.prune_count(),
-            pools: plan.pools().len(),
+            pools: inventory.pools.len(),
         }
         .into());
     }
     Ok(RunSummary {
+        daily,
         snapshots_created: report.snapshots_created,
         snapshots_pruned: report.snapshots_pruned,
         snapshots_protected: plan.protected_snapshot_count(),
-        pools: plan.pools().len(),
+        pools: inventory.pools.len(),
         warnings,
     })
 }
@@ -331,7 +427,7 @@ fn missing_dataset_warnings(inventory: &Inventory) -> Vec<String> {
     warnings
 }
 
-/// Build the success or failure notification for a mutating command.
+/// Build the success or failure notification for a run or health check.
 fn run_notice(
     command: &str,
     config: &Config,
@@ -428,13 +524,188 @@ fn journal_command() -> Option<String> {
     valid.then(|| format!("journalctl _SYSTEMD_INVOCATION_ID={invocation}"))
 }
 
-fn mutating_command(command: &Commands) -> Option<&'static str> {
+fn notifying_command(command: &Commands) -> Option<&'static str> {
     match command {
         Commands::Run { dry_run: false } => Some("run"),
         Commands::Snapshot { dry_run: false } => Some("snapshot"),
         Commands::Prune { dry_run: false } => Some("prune"),
+        Commands::Health { .. } => Some("health"),
         _ => None,
     }
+}
+
+fn daily_notice(
+    config: &Config,
+    inventory: &Inventory,
+    plan: &Plan,
+    cache: &StatusCache,
+) -> Notice {
+    let latest = if plan.snapshots.is_empty() {
+        let removed: std::collections::BTreeMap<_, _> = plan
+            .prunes
+            .iter()
+            .map(|action| (action.dataset.as_str(), &action.guids))
+            .collect();
+        inventory
+            .snapshots
+            .iter()
+            .filter(|s| {
+                s.managed
+                    && !removed
+                        .get(s.dataset.as_str())
+                        .is_some_and(|guids| guids.contains_key(&s.name))
+            })
+            .map(|s| s.created)
+            .max()
+            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| "none".to_owned())
+    } else {
+        "created this run".to_owned()
+    };
+    Notice {
+        headline: "zsnap daily summary".into(),
+        host: notification::hostname(&config.notifications),
+        fields: vec![
+            NoticeField::text(
+                "Inventory",
+                format!(
+                    "{} datasets, {} snapshots, {} managed",
+                    cache.totals.datasets, cache.totals.snapshots, cache.totals.managed_snapshots
+                ),
+            ),
+            NoticeField::text("Latest managed snapshot", latest),
+            NoticeField::text(
+                "Run",
+                format!(
+                    "{} created, {} pruned, {} protected",
+                    plan.snapshot_count(),
+                    plan.prune_count(),
+                    plan.protected_snapshot_count()
+                ),
+            ),
+        ],
+        details_heading: "Pools".into(),
+        details: cache
+            .pools
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}: {}% used, {} snapshots",
+                    p.name,
+                    p.capacity_percent.unwrap_or_default(),
+                    p.snapshots
+                )
+            })
+            .collect(),
+    }
+}
+
+fn last_run(config: &Config) -> Result<chrono::DateTime<Utc>> {
+    let path = state_path(&config.settings.cache_file, "last-run");
+    serde_json::from_slice(
+        &fs::read(&path)
+            .with_context(|| format!("no completed run heartbeat at {}", path.display()))?,
+    )
+    .context("invalid run heartbeat")
+}
+
+#[derive(Default, Serialize)]
+struct HealthReport {
+    last_successful_run: Option<chrono::DateTime<Utc>>,
+    coverage: Vec<serde_json::Value>,
+    errors: Vec<String>,
+}
+
+fn health(config: &Config, grace_seconds: u32, json: bool) -> Result<RunSummary> {
+    let mut report = HealthReport::default();
+    let result = probe_health(config, grace_seconds, &mut report);
+    if let Err(error) = &result {
+        report.errors.push(format!("{error:#}"));
+    }
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+    }
+    let summary = result?;
+    if !report.errors.is_empty() {
+        bail!("{}", report.errors.join("\n"));
+    }
+    if !json && let Some(last) = report.last_successful_run {
+        println!(
+            "healthy, last complete run {last}, {} snapshot schedules checked",
+            report.coverage.len()
+        );
+    }
+    Ok(summary)
+}
+
+fn probe_health(
+    config: &Config,
+    grace_seconds: u32,
+    report: &mut HealthReport,
+) -> Result<RunSummary> {
+    use zsnap::model::SnapshotKind;
+    use zsnap::planner::{CLOCK_TOLERANCE, most_recent_preferred, snapshot_kind};
+    let now = Utc::now();
+    let threshold = now - chrono::Duration::seconds(grace_seconds.into());
+    let last = last_run(config)?;
+    report.last_successful_run = Some(last);
+    if last < threshold || last.timestamp() > now.timestamp() + CLOCK_TOLERANCE {
+        bail!("last complete zsnap run at {last} is outside the {grace_seconds}s health window");
+    }
+    // Bound a stuck health probe independently of the scheduled job.
+    let mut settings = config.settings.clone();
+    if settings.zfs_timeout == 0 || settings.zfs_timeout > 60 {
+        settings.zfs_timeout = 60;
+    }
+    let inventory = Inventory::discover(&settings, config.datasets.keys().map(String::as_str))?;
+    inventory.require_datasets(|name| !config.datasets[name].optional)?;
+    let datasets = resolve_datasets(config, &inventory)?;
+    let mut latest = std::collections::BTreeMap::new();
+    for snapshot in &inventory.snapshots {
+        let Some(kind) = snapshot_kind(&settings.snapshot_prefix, &snapshot.name) else {
+            continue;
+        };
+        if snapshot.created > now.timestamp() + CLOCK_TOLERANCE {
+            bail!(
+                "future snapshot creation time for {}@{}",
+                snapshot.dataset,
+                snapshot.name
+            );
+        }
+        let time = latest
+            .entry((snapshot.dataset.as_str(), kind))
+            .or_insert(snapshot.created);
+        *time = (*time).max(snapshot.created);
+    }
+    for dataset in &datasets {
+        if !dataset.policy.autosnap {
+            continue;
+        }
+        for kind in SnapshotKind::ALL {
+            if dataset.policy.retention(kind) == 0 {
+                continue;
+            }
+            let boundary =
+                most_recent_preferred(kind, &dataset.policy, threshold, settings.timezone)?;
+            let created = latest.get(&(dataset.name.as_str(), kind)).copied();
+            if created.is_none_or(|time| time < boundary.timestamp()) {
+                report.errors.push(format!(
+                    "{} has no {kind} snapshot since {boundary}",
+                    dataset.name
+                ));
+            }
+            report.coverage.push(serde_json::json!({"dataset":dataset.name,"kind":kind,"latest":created,"expected_since":boundary}));
+        }
+    }
+    Ok(RunSummary {
+        daily: None,
+        snapshots_created: 0,
+        snapshots_pruned: 0,
+        snapshots_protected: 0,
+        pools: inventory.pools.len(),
+        warnings: vec![],
+    })
 }
 
 fn show_status(config: &Config, refresh: bool, json: bool, verbose: bool) -> Result<()> {
@@ -446,6 +717,7 @@ fn show_status(config: &Config, refresh: bool, json: bool, verbose: bool) -> Res
         let inventory =
             Inventory::discover(&config.settings, config.datasets.keys().map(String::as_str))?;
         missing_dataset_warnings(&inventory);
+        inventory.require_datasets(|name| !config.datasets[name].optional)?;
         let cache = StatusCache::from_inventory(
             &inventory,
             config.datasets.keys().cloned(),
@@ -466,10 +738,12 @@ fn show_status(config: &Config, refresh: bool, json: bool, verbose: bool) -> Res
         )
     };
 
+    let last_successful_run = last_run(config).ok();
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&StatusOutput {
+                last_successful_run,
                 source,
                 cache_file: cache_path.display().to_string(),
                 status: &cache,
@@ -493,6 +767,9 @@ fn show_status(config: &Config, refresh: bool, json: bool, verbose: bool) -> Res
         .collect::<Vec<_>>()
         .join(", ");
     println!("status source: {source} ({})", cache_path.display());
+    if let Some(run) = last_successful_run {
+        println!("last complete run: {run}");
+    }
     println!(
         "updated: {generated_at} ({})",
         format_cache_age(cache.generated_at)
@@ -683,7 +960,7 @@ fn check(config: &Config, probe: bool, json: bool) -> Result<()> {
     let (resolved_datasets, pools) = if probe {
         let inventory =
             Inventory::discover(&config.settings, config.datasets.keys().map(String::as_str))?;
-        inventory.require_complete()?;
+        inventory.require_datasets(|name| !config.datasets[name].optional)?;
         let resolved = resolve_datasets(config, &inventory)?;
         (Some(resolved.len()), Some(inventory.pools.len()))
     } else {
@@ -744,6 +1021,12 @@ fn print_plan(plan: &Plan, json: bool) -> Result<()> {
         );
     }
     for action in &plan.prunes {
+        for kind in &action.zero_retention {
+            println!(
+                "  WARNING {} has zero {kind} retention, all eligible snapshots in this class will be deleted",
+                action.dataset
+            );
+        }
         println!(
             "  PRUNE  [{}] {} @ {}",
             action.pool,
@@ -840,6 +1123,30 @@ mod tests {
             .find(|field| field.label == label)
             .unwrap_or_else(|| panic!("missing {label} field"))
             .value
+    }
+
+    #[test]
+    fn daily_summary_excludes_pruned_recovery_points() {
+        let config = Config::parse("version=1\n[tank]\nautosnap=false\nhourly=0\n").unwrap();
+        let inventory = Inventory {
+            datasets: ["tank".to_owned()].into(),
+            snapshots: zsnap::zfs::parse_snapshots(
+                "tank@autosnap_2020-01-01_00:00:00_hourly\t1577836800\tyes\t0\t-\t17\n",
+            )
+            .unwrap(),
+            pools: zsnap::zfs::parse_pools("tank\t40\n").unwrap(),
+            ..Inventory::default()
+        };
+        let datasets = resolve_datasets(&config, &inventory).unwrap();
+        let plan = zsnap::planner::build_plan(&config, &inventory, &datasets, Utc::now()).unwrap();
+        assert_eq!(
+            plan.prunes[0].zero_retention,
+            [zsnap::model::SnapshotKind::Hourly]
+        );
+        let cache =
+            StatusCache::from_inventory(&inventory, [], std::time::Duration::ZERO, Some(&plan));
+        let notice = daily_notice(&config, &inventory, &plan, &cache);
+        assert_eq!(field(&notice, "Latest managed snapshot"), "none");
     }
 
     #[test]

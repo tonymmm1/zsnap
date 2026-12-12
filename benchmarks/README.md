@@ -19,7 +19,7 @@ those pools.
 - Git and network access for the default temporary Sanoid checkouts.
 - Perl with Sanoid's `Config::IniFiles` and `Capture::Tiny` modules. Verify them
   with `perl -MConfig::IniFiles -MCapture::Tiny -e 1`.
-- Bash, GNU `date`, `awk`, `sed`, `sort`, `truncate`, and standard core utilities.
+- Bash, GNU `date`, `awk`, `jq`, `sed`, `sort`, `truncate`, and standard core utilities.
 
 Run the default comparison with:
 
@@ -82,11 +82,11 @@ reverse scenario order to reduce ordering bias. Timed regions include normal
 inventory, configuration, planning, and mutation work. Pool creation, snapshot
 seeding, correctness checks, and cleanup are excluded.
 
-After the prune trials, the harness separately times a warm non-mutating zsnap
-prune plan and its three native inventory calls. This distinguishes fresh ZFS
-enumeration from policy work and mutation/process overhead. It is diagnostic,
-not a claim that independently timed commands add perfectly to the end-to-end
-measurement.
+After the prune trials, the harness separately times a warm zsnap prune plan
+and each of the three inventory queries, with one process per pool in parallel.
+Production workers overlap different stages, so these timings can overlap too.
+Full pruning also includes a fresh `zfs get` before each destroy batch. Only
+snapshot and destroy commands contribute to the mutation count.
 
 Environment variables make the workload adjustable without editing the script:
 

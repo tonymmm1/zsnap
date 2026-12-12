@@ -18,13 +18,15 @@ STATIC_TARGET_ENV := $(shell printf '%s' '$(STATIC_TARGET)' | tr '[:lower:]-' '[
 PACKAGE_VERSION ?= $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
 PACKAGE_ARCH ?= $(if $(findstring aarch64,$(STATIC_TARGET)),arm64,amd64)
 NFPM ?= nfpm
-RUST_SOURCES := $(wildcard src/*.rs tests/*.rs)
+RUST_SOURCES := $(wildcard src/*.rs src/*/*.rs tests/*.rs)
 CONFIG_TARGET := $(DESTDIR)$(SYSCONFDIR)/zsnap/zsnap.toml
 CONFIG_SOURCE ?= contrib/zsnap.toml.example
 ENV_TARGET := $(DESTDIR)$(SYSCONFDIR)/zsnap/webhooks.env
 CACHE_TARGET := $(DESTDIR)$(LOCALSTATEDIR)/lib/zsnap/zsnap.cache
 SERVICE_TARGET := $(DESTDIR)$(SYSTEMD_UNIT_DIR)/zsnap.service
 TIMER_TARGET := $(DESTDIR)$(SYSTEMD_UNIT_DIR)/zsnap.timer
+HEALTH_SERVICE_TARGET := $(DESTDIR)$(SYSTEMD_UNIT_DIR)/zsnap-health.service
+HEALTH_TIMER_TARGET := $(DESTDIR)$(SYSTEMD_UNIT_DIR)/zsnap-health.timer
 OPENRC_TARGET := $(DESTDIR)$(OPENRC_INIT_DIR)/zsnap
 PERIODIC_TARGET := $(DESTDIR)$(PERIODIC_DIR)/zsnap
 # The files in contrib/ name the default binary path; point them at BINDIR instead.
@@ -122,6 +124,9 @@ install-systemd:
 	$(WITH_BINDIR) contrib/zsnap.service > $(SERVICE_TARGET)
 	chmod 644 $(SERVICE_TARGET)
 	install -m644 contrib/zsnap.timer $(TIMER_TARGET)
+	$(WITH_BINDIR) contrib/zsnap-health.service > $(HEALTH_SERVICE_TARGET)
+	chmod 644 $(HEALTH_SERVICE_TARGET)
+	install -m644 contrib/zsnap-health.timer $(HEALTH_TIMER_TARGET)
 
 install-openrc-service:
 	install -d -m755 $(DESTDIR)$(OPENRC_INIT_DIR)
@@ -153,7 +158,8 @@ disable-openrc:
 uninstall: uninstall-systemd
 
 uninstall-systemd: disable uninstall-common
-	rm -f $(SERVICE_TARGET) $(TIMER_TARGET)
+	-systemctl disable --now zsnap-health.timer
+	rm -f $(SERVICE_TARGET) $(TIMER_TARGET) $(HEALTH_SERVICE_TARGET) $(HEALTH_TIMER_TARGET)
 	@if [ -z "$(DESTDIR)" ]; then systemctl daemon-reload; fi
 
 uninstall-openrc: disable-openrc uninstall-common

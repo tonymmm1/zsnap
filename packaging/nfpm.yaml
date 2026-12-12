@@ -19,6 +19,39 @@ scripts:
   postinstall: packaging/postinstall.sh
   postremove: packaging/postremove.sh
 contents:
+  - src: ${PACKAGE_SERVICE_DIR}/zsnap-health.service
+    expand: true
+    dst: /usr/lib/systemd/system/zsnap-health.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: contrib/zsnap-health.timer
+    dst: /usr/lib/systemd/system/zsnap-health.timer
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: ${PACKAGE_SERVICE_DIR}/zsnap-health.service
+    expand: true
+    dst: /usr/lib/systemd/system/zsnap-health.service
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: contrib/zsnap-health.timer
+    dst: /usr/lib/systemd/system/zsnap-health.timer
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: ${PACKAGE_SERVICE_DIR}/zsnap-health.service
+    expand: true
+    dst: /usr/lib/systemd/system/zsnap-health.service
+    packager: archlinux
+    file_info:
+      mode: 0644
+  - src: contrib/zsnap-health.timer
+    dst: /usr/lib/systemd/system/zsnap-health.timer
+    packager: archlinux
+    file_info:
+      mode: 0644
   - src: ${PACKAGE_BINARY}
     dst: /usr/bin/zsnap
     expand: true

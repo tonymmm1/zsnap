@@ -54,6 +54,8 @@ retry_backoff_milliseconds = 500
 # Normally a webhook outage is logged but does not make a successful snapshot
 # run fail. Enable this only if monitoring delivery is part of job success.
 fail_on_error = false
+# Retain undelivered incident alerts for retry on later runs.
+persist_failures = false
 
 # Override the host label in messages. If omitted, HOSTNAME or /etc/hostname is used.
 # hostname = "storage-01"
@@ -72,7 +74,7 @@ fail_on_error = false
 # name = "storage-discord"
 # kind = "discord"
 # url = "https://discord.com/api/webhooks/REPLACE/REPLACE"
-# events = ["failure", "success"]
+# events = ["failure", "recovery", "daily"]
 #
 # [[notifications.webhooks]]
 # name = "operations-slack"
@@ -126,6 +128,7 @@ yearly = 0
 # Manage every dataset below tank/data individually. Explicit child sections can
 # override this inherited policy. A pool root is also supported as [tank].
 # [tank/data]
+# optional = false # Set true only for intentionally offline sections.
 # use_templates = [production]
 # recursive = true
 

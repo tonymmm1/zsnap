@@ -55,6 +55,8 @@ install -m 644 \
   contrib/webhooks.env.example \
   contrib/zsnap.service \
   contrib/zsnap.timer \
+  contrib/zsnap-health.service \
+  contrib/zsnap-health.timer \
   "$package_dir/contrib/"
 install -m 755 \
   contrib/zsnap.openrc \

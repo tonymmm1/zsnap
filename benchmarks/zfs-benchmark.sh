@@ -144,7 +144,7 @@ fi
 ZFS_BIN=$(resolve_executable zfs)
 ZPOOL_BIN=$(resolve_executable zpool)
 TRUNCATE_BIN=$(resolve_executable truncate)
-for utility in awk date df git grep hostname install mktemp paste sed sort; do
+for utility in awk date df git grep hostname install jq mktemp paste sed sort; do
     command -v "$utility" >/dev/null || die "required utility is missing: $utility"
 done
 [[ $(date +%s%N) =~ ^[0-9]{15,}$ ]] || die "GNU date with nanosecond timestamps is required"
@@ -373,15 +373,26 @@ timed_variant() {
 
 measure_inventory_command() {
     local id=$1 label=$2
-    local trial start end elapsed ms
+    local trial start end elapsed ms i failed
+    local -a targets=("${ROOT_DATASETS[@]}") pids
+    if [[ $id == pool-list ]]; then targets=("${POOLS[@]}"); fi
     shift 2
     for ((trial = 1; trial <= TRIALS; trial++)); do
         printf '  trial %d/%d  %-38s' "$trial" "$TRIALS" "$label"
+        pids=()
+        failed=0
         start=$(date +%s%N)
-        if ! "$@" >"$WORK_DIR/last-command.log" 2>&1; then
-            sed -n '1,260p' "$WORK_DIR/last-command.log" >&2
-            die "$label command failed"
-        fi
+        for i in "${!targets[@]}"; do
+            "$@" "${targets[$i]}" >"$WORK_DIR/inventory-$i.log" 2>&1 &
+            pids+=("$!")
+        done
+        for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+                sed -n '1,260p' "$WORK_DIR/inventory-$i.log" >&2
+                failed=1
+            fi
+        done
+        ((failed == 0)) || die "$label command failed"
         end=$(date +%s%N)
         elapsed=$((end - start))
         ms=$(awk -v ns="$elapsed" 'BEGIN { printf "%.3f", ns / 1000000 }')
@@ -399,11 +410,14 @@ measure_prune_plan() {
     printf '\nDiagnostic: warm prune planning only\n'
     clear_snapshots
     seed_prune_snapshots zsnap
-    if ! "$ZSNAP_BIN" --config "$config" plan --scope prune >"$WORK_DIR/last-command.log" 2>&1; then
+    if ! "$ZSNAP_BIN" --config "$config" --json plan --scope prune >"$WORK_DIR/last-command.log"; then
         sed -n '1,260p' "$WORK_DIR/last-command.log" >&2
         die "prune plan warm-up failed"
     fi
-    if ! grep -Fq "plan: create 0 snapshot(s), prune $expected snapshot(s), $POOL_COUNT pool(s)" "$WORK_DIR/last-command.log"; then
+    if ! jq -e --argjson expected "$expected" --argjson pools "$POOL_COUNT" '
+        (.snapshots | length) == 0 and (.errors | length) == 0 and
+        ([.prunes[].names | length] | add) == $expected and
+        ([.prunes[].pool] | unique | length) == $pools' "$WORK_DIR/last-command.log" >/dev/null; then
         sed -n '1,80p' "$WORK_DIR/last-command.log" >&2
         die "prune plan count mismatch"
     fi
@@ -424,11 +438,11 @@ measure_prune_plan() {
     done
     printf '\nDiagnostic: warm inventory command components\n'
     measure_inventory_command dataset-list "configured-root dataset list" \
-        "$ZFS_BIN" list -H -p -r -t filesystem,volume -o name "${ROOT_DATASETS[@]}"
+        "$ZFS_BIN" list -H -p -r -t filesystem,volume -o name,org.zsnap:managed
     measure_inventory_command snapshot-list "managed-root snapshot/property list" \
-        "$ZFS_BIN" list -H -p -r -t snapshot -o "name,creation,org.zsnap:managed" "${ROOT_DATASETS[@]}"
+        "$ZFS_BIN" list -H -p -r -t snapshot -o "name,creation,org.zsnap:managed,userrefs,clones,guid"
     measure_inventory_command pool-list "configured-pool capacity list" \
-        "$ZPOOL_BIN" list -H -p -o name,capacity "${POOLS[@]}"
+        "$ZPOOL_BIN" list -H -p -o name,capacity
     clear_snapshots
 }
 
@@ -522,7 +536,7 @@ html_table() {
 
 render_reports() {
     local generated os kernel zfs_version zsnap_version stable_version development_version development_revision cpu fs commit source_markdown source_html
-    local per_pool total seeded csu csb cad cas psu psb pad pas c_batch c_pool p_batch p_pool c_small p_small fastest_c fastest_p stable_create dev_create stable_prune dev_prune dev_create_ratio dev_prune_ratio plan_only prune_execution plan_share dataset_list snapshot_list pool_list plan_residual snapshot_plan_share snapshot_full_share
+    local per_pool total seeded csu csb cad cas psu psb pad pas c_batch c_pool p_batch p_pool c_small p_small fastest_c fastest_p stable_create dev_create stable_prune dev_prune dev_create_ratio dev_prune_ratio plan_only prune_execution plan_share dataset_list snapshot_list pool_list
     generated=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
     os=$(awk -F= '$1 == "PRETTY_NAME" { v=$2; gsub(/^"|"$/, "", v); print v; exit }' /etc/os-release)
     kernel=$(uname -srmo)
@@ -557,9 +571,6 @@ render_reports() {
     dataset_list=$(raw_median inventory dataset-list)
     snapshot_list=$(raw_median inventory snapshot-list)
     pool_list=$(raw_median inventory pool-list)
-    plan_residual=$(awk -v plan="$plan_only" -v datasets="$dataset_list" -v snapshots="$snapshot_list" -v pools="$pool_list" 'BEGIN { value=plan-datasets-snapshots-pools; if (value<0) value=0; printf "%.3f", value }')
-    snapshot_plan_share=$(awk -v plan="$plan_only" -v snapshots="$snapshot_list" 'BEGIN { printf "%.1f", 100*snapshots/plan }')
-    snapshot_full_share=$(awk -v full="$pad" -v snapshots="$snapshot_list" 'BEGIN { printf "%.1f", 100*snapshots/full }')
     c_batch=$(ratio "$csu" "$csb"); c_pool=$(ratio "$csb" "$cad"); p_batch=$(ratio "$psu" "$psb"); p_pool=$(ratio "$psb" "$pad")
     c_small=$(ratio "$cas" "$cad"); p_small=$(ratio "$pas" "$pad")
     fastest_c=$(awk -F '\t' '$1=="snapshot" && $4=="zsnap" { if (!s || $10<b) { s=1;b=$10;l=$3;x=$14 } } END { printf "%s (%s ms, %s× Sanoid stable)",l,b,x }' "$SUMMARY_TSV")
@@ -581,17 +592,15 @@ render_reports() {
         printf '\n## Prune path diagnostic\n\n'
         printf 'A separate warm, non-mutating `zsnap plan --scope prune` pass used the same %s managed snapshots to isolate fresh discovery, configuration, and policy planning from deletion.\n\n' "$seeded"
         printf '| Measurement | Median | Interpretation |\n| --- | ---: | --- |\n'
-        printf '| Full zsnap auto/default prune | %s ms | Discovery, planning, and %s batched destroy processes |\n' "$pad" "$total"
+        printf '| Full zsnap auto/default prune | %s ms | Discovery, planning, fresh property checks and batched deletes |\n' "$pad"
         printf '| Warm prune plan only | %s ms | Fresh discovery and policy work; no mutation |\n' "$plan_only"
-        printf '| ↳ Configured-root dataset list | %s ms | One scoped `zfs list` process |\n' "$dataset_list"
-        printf '| ↳ Managed-root snapshot/property list | %s ms | One scoped `zfs list` process |\n' "$snapshot_list"
-        printf '| ↳ Configured-pool capacity list | %s ms | One scoped `zpool list` process |\n' "$pool_list"
-        printf '| ↳ Other plan work (approximate) | %s ms | Locking, TOML, parsing, policy, rendering, and median subtraction noise |\n' "$plan_residual"
-        printf '| Full minus plan (approximate) | %s ms | Mutation/process residual; not independently timed |\n\n' "$prune_execution"
+        printf '| Configured-root dataset list | %s ms | Parallel `zfs list` per pool |\n' "$dataset_list"
+        printf '| Managed-root snapshot/property list | %s ms | Parallel `zfs list` per pool |\n' "$snapshot_list"
+        printf '| Configured-pool capacity list | %s ms | Parallel `zpool list` per pool |\n' "$pool_list"
+        printf '| Full minus plan (approximate) | %s ms | Includes revalidation, mutation, caching and timing noise |\n\n' "$prune_execution"
         printf '\n## What this run says\n\n'
         printf -- '- Sanoid development took **%s×** the stable snapshot time and **%s×** the stable prune time on this isolated topology.\n' "$dev_create_ratio" "$dev_prune_ratio"
-        printf -- '- Warm fresh discovery and planning were **%s%%** of the fastest full prune median. That is the maximum share a perfect plan cache could remove, but deletion candidates still require fresh revalidation for safety.\n' "$plan_share"
-        printf -- '- The fresh snapshot/property scan alone was **%s%%** of plan time and **%s%%** of full prune time, making that native query the first optimization target.\n' "$snapshot_plan_share" "$snapshot_full_share"
+        printf -- '- The warm plan median was **%s%%** of the default full prune median. Each pool runs independently and stages overlap. Use the individual query times as diagnostics only.\n' "$plan_share"
         printf -- '- Fastest zsnap snapshot scenario: **%s**.\n- Fastest zsnap prune scenario: **%s**.\n' "$fastest_c" "$fastest_p"
         printf -- '- At one pool worker, default batching changed snapshot time by **%s×** and prune time by **%s×** versus batch size 1.\n' "$c_batch" "$p_batch"
         printf -- '- With default batches, auto pool workers changed snapshot time by **%s×** and prune time by **%s×** versus one worker.\n' "$c_pool" "$p_pool"
@@ -606,7 +615,7 @@ render_reports() {
         printf -- '- The current portable default already uses OpenZFS comma-list deletion per dataset and preserves granular errors and hooks.\n'
         printf -- '- Repeat on physical HDD, SSD, and NVMe pools before changing production settings. Sparse files are useful for regressions, not device tuning.\n\n'
         printf '## Method\n\nEach snapshot trial starts empty and must create one hourly snapshot per dataset. Each prune trial seeds %s expired Sanoid-compatible snapshots per dataset; zsnap seeds carry `org.zsnap:managed=yes`, while Sanoid seeds are unmarked. A successful prune returns to zero.\n\n' "$PRUNE_SNAPSHOTS"
-        printf 'Both Sanoid versions and zsnap manage the same recursive roots and policy. Sanoid uses `--force-update` because the harness changes state externally. Setup, seeding, correctness checks, and cleanup are outside timed regions. The warm plan diagnostic and its three native inventory commands are timed separately on one seeded inventory. No Sanoid source is copied into this repository.\n\nRaw timings: [`results.tsv`](results.tsv). Reproduce with `make benchmark`; see [`README.md`](README.md).\n'
+        printf 'Both Sanoid versions and zsnap manage the same recursive roots and policy. Sanoid uses `--force-update` because the harness changes state externally. Setup, seeding, correctness checks, and cleanup are outside timed regions. The warm plan diagnostic and its three parallel sets of inventory queries are timed separately on one seeded inventory. No Sanoid source is copied into this repository.\n\nRaw timings: [`results.tsv`](results.tsv). Reproduce with `make benchmark`; see [`README.md`](README.md).\n'
     } >"$WORK_DIR/results.md"
 
     {
@@ -621,14 +630,13 @@ EOF
         printf '<tr><th>Sanoid stable</th><td><code>%s</code></td></tr><tr><th>Sanoid development</th><td><code>%s, master %s</code></td></tr>' "$(printf '%s' "$stable_version"|html_escape)" "$(printf '%s' "$development_version"|html_escape)" "$development_revision"
         printf '<tr><th>Topology</th><td>%s pools × %s datasets (%s total)</td></tr><tr><th>Prune workload</th><td>%s/dataset (%s total)</td></tr><tr><th>Sampling</th><td>1 warm-up + %s trials</td></tr></tbody></table></div>' "$POOL_COUNT" "$per_pool" "$total" "$PRUNE_SNAPSHOTS" "$seeded" "$TRIALS"
         printf '<h2>Results</h2><p>End-to-end time; mutation-call count excludes discovery calls.</p><div class="wrap">'; html_table; printf '</div>'
-        printf '<h2>Prune path diagnostic</h2><div class="wrap"><table><thead><tr><th>Measurement</th><th>Median</th></tr></thead><tbody><tr><td>Full zsnap auto/default prune</td><td class="n">%s ms</td></tr><tr><td>Warm prune plan only</td><td class="n">%s ms</td></tr><tr><td>Configured-root dataset list</td><td class="n">%s ms</td></tr><tr><td>Managed-root snapshot/property list</td><td class="n">%s ms</td></tr><tr><td>Configured-pool capacity list</td><td class="n">%s ms</td></tr><tr><td>Other plan work (approximate)</td><td class="n">%s ms</td></tr><tr><td>Full minus plan (approximate)</td><td class="n">%s ms</td></tr></tbody></table></div>' "$pad" "$plan_only" "$dataset_list" "$snapshot_list" "$pool_list" "$plan_residual" "$prune_execution"
+        printf '<h2>Prune path diagnostic</h2><div class="wrap"><table><thead><tr><th>Measurement</th><th>Median</th></tr></thead><tbody><tr><td>Full zsnap auto/default prune</td><td class="n">%s ms</td></tr><tr><td>Warm prune plan only</td><td class="n">%s ms</td></tr><tr><td>Configured-root dataset list</td><td class="n">%s ms</td></tr><tr><td>Managed-root snapshot/property list</td><td class="n">%s ms</td></tr><tr><td>Configured-pool capacity list</td><td class="n">%s ms</td></tr><tr><td>Full minus plan (approximate)</td><td class="n">%s ms</td></tr></tbody></table></div>' "$pad" "$plan_only" "$dataset_list" "$snapshot_list" "$pool_list" "$prune_execution"
         printf '<h2>What this run says</h2><ul><li>Fastest snapshot: <strong>%s</strong>.</li><li>Fastest prune: <strong>%s</strong>.</li>' "$(printf '%s' "$fastest_c"|html_escape)" "$(printf '%s' "$fastest_p"|html_escape)"
         printf '<li>Sanoid development took %s× stable snapshot time and %s× stable prune time.</li>' "$dev_create_ratio" "$dev_prune_ratio"
-        printf '<li>Warm fresh discovery and planning were %s%% of the fastest full prune median; a deletion cache would still need fresh revalidation.</li>' "$plan_share"
-        printf '<li>The snapshot/property scan alone was %s%% of plan time and %s%% of full prune time.</li>' "$snapshot_plan_share" "$snapshot_full_share"
+        printf '<li>The warm plan median was %s%% of the default full prune median. Timings can overlap across pools.</li>' "$plan_share"
         printf '<li>Serial batching ratios: %s× snapshot, %s× prune.</li><li>Auto-pool ratios with default batches: %s× snapshot, %s× prune.</li><li>Defaults versus small batches: %s× snapshot, %s× prune.</li></ul>' "$c_batch" "$p_batch" "$c_pool" "$p_pool" "$c_small" "$p_small"
         printf '<h2>Improvement guidance</h2><ul><li>Keep default batching and overlap only independent pools.</li><li>Keep fresh inventory scoped to configured roots and pools; optimize native reads before adding a cache.</li><li>Recursive destroy needs proof that every descendant candidate is safe.</li><li>Keep channel programs optional unless enormous real prune sets justify root-only Lua and partial-application complexity.</li><li>Retest on physical pools before device tuning.</li></ul>'
-        printf '<h2>Method</h2><p>Snapshot runs create one snapshot per dataset. Prune runs seed %s expired snapshots per dataset; zsnap seeds carry <code>org.zsnap:managed=yes</code>. All outcomes are verified. A separate warm plan-only pass and its three native inventory commands are timed on the same seeded state.</p><p><a href="results.tsv">Raw timings</a> · <a href="README.md">Benchmark guide</a></p></main></body></html>\n' "$PRUNE_SNAPSHOTS"
+        printf '<h2>Method</h2><p>Snapshot runs create one snapshot per dataset. Prune runs seed %s expired snapshots per dataset; zsnap seeds carry <code>org.zsnap:managed=yes</code>. All outcomes are verified. A separate warm plan-only pass and its three parallel sets of inventory queries are timed on the same seeded state.</p><p><a href="results.tsv">Raw timings</a> · <a href="README.md">Benchmark guide</a></p></main></body></html>\n' "$PRUNE_SNAPSHOTS"
     } >"$WORK_DIR/results.html"
 
     install -m 644 "$RAW_TSV" "$REPORT_TSV"

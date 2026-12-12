@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::config::Settings;
 use crate::process::output_with_timeout;
@@ -13,6 +13,8 @@ pub const MANAGED_PROPERTY: &str = "org.zsnap:managed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
+    pub guid: u64,
+    pub nonstandard_marker: bool,
     pub dataset: String,
     pub name: String,
     pub created: i64,
@@ -49,14 +51,18 @@ impl Inventory {
     ) -> Result<Self> {
         let configured_datasets: BTreeSet<_> =
             configured_datasets.into_iter().map(str::to_owned).collect();
+        ensure!(
+            !configured_datasets.is_empty(),
+            "refusing unscoped ZFS discovery"
+        );
         // `zfs list -r` already covers descendants, so passing a nested section as well
         // would make ZFS traverse that subtree a second time.
         let mut roots: Vec<&String> = configured_datasets
             .iter()
             .filter(|dataset| {
-                !configured_datasets
-                    .iter()
-                    .any(|ancestor| is_descendant(dataset, ancestor))
+                !dataset
+                    .match_indices('/')
+                    .any(|(pos, _)| configured_datasets.contains(&dataset[..pos]))
             })
             .collect();
         let timeout = settings.zfs_timeout();
@@ -80,7 +86,9 @@ impl Inventory {
                 return Ok(Err(missing));
             }
             let output = check_output(&settings.zfs_command, &args, output)?;
-            Ok(Ok(String::from_utf8_lossy(&output.stdout).into_owned()))
+            Ok(Ok(
+                String::from_utf8(output.stdout).context("invalid dataset inventory encoding")?
+            ))
         };
         let mut listing = list_datasets(&roots)?;
         if let Err(missing) = &listing {
@@ -115,7 +123,7 @@ impl Inventory {
             "-t".into(),
             "snapshot".into(),
             "-o".into(),
-            format!("name,creation,{MANAGED_PROPERTY},userrefs,clones").into(),
+            format!("name,creation,{MANAGED_PROPERTY},userrefs,clones,guid").into(),
         ];
         snapshot_args.extend(roots.iter().map(OsString::from));
         let snapshots_output = run_checked(&settings.zfs_command, &snapshot_args, timeout)?;
@@ -133,20 +141,38 @@ impl Inventory {
         pool_args.extend(pools.into_iter().map(OsString::from));
         let pools_output = run_checked(&settings.zpool_command, &pool_args, timeout)?;
 
+        let pools = parse_pools(std::str::from_utf8(&pools_output.stdout)?)?;
+        for root in &roots {
+            let pool = Self::pool_for_dataset(root);
+            ensure!(
+                pools.contains_key(pool),
+                "pool {pool:?} is missing from the zpool inventory"
+            );
+        }
         Ok(Self {
             datasets,
-            snapshots: parse_snapshots(&String::from_utf8_lossy(&snapshots_output.stdout))?,
-            pools: parse_pools(&String::from_utf8_lossy(&pools_output.stdout))?,
+            snapshots: parse_snapshots(std::str::from_utf8(&snapshots_output.stdout)?)?,
+            pools,
             missing,
         })
     }
 
-    /// Fail when any configured section is missing; used by `check --probe`.
+    /// Fail when any configured section is missing.
     pub fn require_complete(&self) -> Result<()> {
-        if self.missing.is_empty() {
+        self.require_datasets(|_| true)
+    }
+
+    pub fn require_datasets(&self, required: impl Fn(&str) -> bool) -> Result<()> {
+        let missing: BTreeSet<_> = self
+            .missing
+            .iter()
+            .filter(|name| required(name))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
             Ok(())
         } else {
-            Err(missing_datasets_error(self.missing.clone()))
+            Err(missing_datasets_error(missing))
         }
     }
 
@@ -277,55 +303,127 @@ fn is_managed_value(value: &str) -> bool {
 }
 
 pub fn parse_snapshots(output: &str) -> Result<Vec<Snapshot>> {
-    let mut snapshots = BTreeMap::new();
+    // The planner orders each retention class. Only borrow full names here
+    // to detect duplicate observations without storing a second owned copy.
+    let mut seen = HashSet::new();
+    let mut snapshots = Vec::new();
     for (index, line) in output.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 5 {
+        let mut fields = line.split('\t');
+        let [
+            Some(full),
+            Some(created),
+            Some(marker),
+            Some(holds),
+            Some(clones),
+            Some(guid),
+            None,
+        ] = std::array::from_fn(|_| fields.next())
+        else {
             bail!(
-                "invalid snapshot listing on line {}: expected 5 tab-separated fields, got {}",
-                index + 1,
-                fields.len()
+                "invalid snapshot listing on line {}: expected 6 tab-separated fields",
+                index + 1
+            );
+        };
+        let snapshot = parse_snapshot(full, created, marker, holds, clones, guid)
+            .with_context(|| format!("invalid snapshot listing on line {}", index + 1))?;
+        ensure!(seen.insert(full), "duplicate snapshot {full}");
+        snapshots.push(snapshot);
+    }
+    Ok(snapshots)
+}
+
+fn parse_snapshot(
+    full: &str,
+    created: &str,
+    marker: &str,
+    holds: &str,
+    clones: &str,
+    guid: &str,
+) -> Result<Snapshot> {
+    let (dataset, name) = full.split_once('@').context("invalid snapshot name")?;
+    ensure!(
+        !dataset.is_empty() && !name.is_empty() && !name.contains('@'),
+        "invalid snapshot name"
+    );
+    Ok(Snapshot {
+        dataset: dataset.to_owned(),
+        name: name.to_owned(),
+        guid: guid.parse().context("invalid snapshot GUID")?,
+        created: created.parse().context("invalid snapshot creation time")?,
+        managed: marker == "yes",
+        nonstandard_marker: !matches!(marker, "-" | "yes") && is_managed_value(marker),
+        user_holds: holds.parse().context("invalid snapshot userrefs")?,
+        has_clones: !matches!(clones, "" | "-"),
+    })
+}
+
+/// Read this dataset's snapshots again immediately before a destroy. Unlike
+/// list, get exposes the property source, including late inheritance changes.
+pub(crate) fn current_snapshots(settings: &Settings, dataset: &str) -> Result<Vec<Snapshot>> {
+    let properties = ["creation", MANAGED_PROPERTY, "userrefs", "clones", "guid"];
+    let mut args = [
+        "get",
+        "-H",
+        "-p",
+        "-d",
+        "1",
+        "-t",
+        "snapshot",
+        "-o",
+        "name,property,value,source",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    args.push(properties.join(",").into());
+    args.push(dataset.into());
+    let output = run_checked(&settings.zfs_command, &args, settings.zfs_timeout())?;
+    let mut rows = BTreeMap::new();
+    for line in std::str::from_utf8(&output.stdout)?.lines() {
+        let mut parts = line.split('\t');
+        let [Some(full), Some(property), Some(value), Some(source), None] =
+            std::array::from_fn(|_| parts.next())
+        else {
+            bail!("malformed snapshot properties on {dataset}");
+        };
+        ensure!(
+            full.split_once('@')
+                .is_some_and(|(parent, _)| parent == dataset),
+            "unexpected snapshot {full} while checking {dataset}"
+        );
+        let index = properties
+            .iter()
+            .position(|p| *p == property)
+            .context("unexpected snapshot property")?;
+        if property == MANAGED_PROPERTY && value == "yes" {
+            ensure!(
+                matches!(source, "local" | "received"),
+                "ambiguous or inherited marker on {full}"
             );
         }
-        let (dataset, name) = fields[0].split_once('@').with_context(|| {
-            format!(
-                "invalid snapshot name {:?} on line {}",
-                fields[0],
-                index + 1
-            )
-        })?;
-        let created = fields[1].parse::<i64>().with_context(|| {
-            format!(
-                "invalid snapshot creation time {:?} on line {}",
-                fields[1],
-                index + 1
-            )
-        })?;
-        let managed = is_managed_value(fields[2]);
-        let user_holds = fields[3].parse::<u64>().with_context(|| {
-            format!(
-                "invalid snapshot userrefs count {:?} on line {}",
-                fields[3],
-                index + 1
-            )
-        })?;
-        let has_clones = !matches!(fields[4].trim(), "" | "-");
-        snapshots.insert(
-            fields[0].to_owned(),
-            Snapshot {
-                dataset: dataset.to_owned(),
-                name: name.to_owned(),
-                created,
-                managed,
-                user_holds,
-                has_clones,
-            },
+        let row = rows.entry(full).or_insert([None; 5]);
+        ensure!(
+            row[index].replace(value).is_none(),
+            "duplicate {property} for {full}"
         );
     }
-    Ok(snapshots.into_values().collect())
+    rows.into_iter()
+        .map(|(full, row)| {
+            let [
+                Some(created),
+                Some(marker),
+                Some(holds),
+                Some(clones),
+                Some(guid),
+            ] = row
+            else {
+                bail!("incomplete snapshot properties for {full}");
+            };
+            parse_snapshot(full, created, marker, holds, clones, guid)
+        })
+        .collect()
 }
 
 pub fn parse_pools(output: &str) -> Result<BTreeMap<String, Pool>> {
@@ -378,8 +476,8 @@ mod tests {
         assert!(parse_datasets("tank\ntank/data\n").is_err());
 
         let snapshots = parse_snapshots(
-            "tank/data@autosnap_2026-08-27_12:00:00_hourly\t1787832000\tyes\t1\ttank/clone-a,tank/clone-b\n\
-             tank/data@manual\t1787831000\t-\t0\t-\n",
+            "tank/data@autosnap_2026-08-27_12:00:00_hourly\t1787832000\tyes\t1\ttank/clone-a,tank/clone-b\t11\n\
+             tank/data@manual\t1787831000\t-\t0\t-\t12\n",
         )
         .unwrap();
         assert_eq!(snapshots.len(), 2);
@@ -392,6 +490,19 @@ mod tests {
 
         let pools = parse_pools("tank\t42%\nbackup\t7%\n").unwrap();
         assert_eq!(pools["tank"].capacity_percent, 42);
+    }
+
+    #[test]
+    fn snapshot_listing_rejects_duplicates_and_requires_numeric_identity() {
+        let row = "tank@manual\t1787831000\tyes\t0\t-\t12\n";
+        assert!(parse_snapshots(&row.repeat(2)).is_err());
+        assert!(parse_snapshots(&row.replace("12\n", "-\n")).is_err());
+        assert!(parse_snapshots(&row.replace("\t12\n", "\n")).is_err());
+        for alias in ["1", "ON", "true", " yes "] {
+            let parsed = parse_snapshots(&row.replace("yes", alias)).unwrap();
+            assert!(!parsed[0].managed);
+            assert!(parsed[0].nonstandard_marker);
+        }
     }
 
     #[test]
