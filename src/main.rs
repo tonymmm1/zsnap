@@ -179,7 +179,12 @@ fn main() -> Result<()> {
         return migrate_sanoid(input, defaults.as_deref(), output.as_deref(), cli.json);
     }
 
-    let webhook_environment_file = notification::environment_file_for_config(&cli.config);
+    let override_config = match &cli.command {
+        Commands::Health { notify_config, .. } => notify_config.as_deref(),
+        _ => None,
+    };
+    let webhook_environment_file =
+        notification::environment_file_for_config(override_config.unwrap_or(&cli.config));
     if let Commands::NotifyTest { message } = &cli.command {
         // Webhooks can be tested before any dataset is configured, so only the
         // notification settings are validated here.
@@ -187,24 +192,24 @@ fn main() -> Result<()> {
         config.notifications.validate()?;
         return notify_test(&config, message, cli.json, &webhook_environment_file);
     }
-    let override_config = match &cli.command {
-        Commands::Health { notify_config, .. } => notify_config.as_deref(),
-        _ => None,
-    };
-    let mut config = match Config::read(&cli.config) {
+    let monitor = override_config.map(Config::read).transpose()?;
+    let config = match Config::read(&cli.config) {
         Ok(config) => config,
         Err(error) => {
-            if let Some(path) = override_config {
-                let monitor = Config::read(path)?;
+            if let Some(monitor) = &monitor {
                 monitor.notifications.validate()?;
+                // Parser diagnostics may quote the contents of the main file.
                 let result = Err(anyhow!("could not read or parse {}", cli.config.display()));
                 let (_, notice) =
-                    run_notice("health", &monitor, &cli.config, Local::now(), 0.0, &result);
-                match notification::deliver_with_environment_file(
-                    &monitor.notifications,
+                    run_notice("health", monitor, &cli.config, Local::now(), 0.0, &result);
+                match deliver_notice(
+                    monitor,
+                    None,
+                    "health",
                     DeliveryEvent::Failure,
                     &notice,
-                    &notification::environment_file_for_config(path),
+                    &webhook_environment_file,
+                    None,
                 ) {
                     Ok(report) => print_notification_errors(&report),
                     Err(err) => eprintln!("NOTIFICATION ERROR: {err:#}"),
@@ -214,13 +219,9 @@ fn main() -> Result<()> {
         }
     };
     let validation = config.validate();
-    let webhook_environment_file = if let Some(path) = override_config {
-        config.notifications = Config::read(path)?.notifications;
-        notification::environment_file_for_config(path)
-    } else {
-        webhook_environment_file
-    };
-    config.notifications.validate()?;
+    // Keep monitor history in the same place across main-config failures and repairs.
+    let notifier = monitor.as_ref().unwrap_or(&config);
+    notifier.notifications.validate()?;
     if let Commands::Check { probe } = &cli.command {
         validation?;
         return check(&config, *probe, cli.json);
@@ -233,7 +234,6 @@ fn main() -> Result<()> {
     let notification_command = notifying_command(&cli.command);
     let started_at = Local::now();
     let started = Instant::now();
-    let valid_config = validation.is_ok();
     let result = validation.and_then(|_| match cli.command {
         Commands::Health { grace_seconds, .. } => health(&config, grace_seconds, cli.json),
         _ => run_zfs_command(&cli, &config),
@@ -242,36 +242,24 @@ fn main() -> Result<()> {
     if let Some(command) = notification_command {
         let (event, notice) = run_notice(
             command,
-            &config,
+            notifier,
             &cli.config,
             started_at,
             started.elapsed().as_secs_f64(),
             &result,
         );
-        let delivery = if valid_config {
-            notification::deliver_run(
-                &config.notifications,
-                event,
-                &notice,
-                &webhook_environment_file,
-                &state_path(
-                    &config.settings.cache_file,
-                    &format!("notifications-{command}"),
-                ),
-                result
-                    .as_ref()
-                    .ok()
-                    .and_then(|summary| summary.daily.as_ref()),
-            )
-        } else {
-            // An invalid configuration may have unusable or conflicting paths.
-            notification::deliver_with_environment_file(
-                &config.notifications,
-                event,
-                &notice,
-                &webhook_environment_file,
-            )
-        };
+        let delivery = deliver_notice(
+            notifier,
+            monitor.as_ref().map(|_| &config),
+            command,
+            event,
+            &notice,
+            &webhook_environment_file,
+            result
+                .as_ref()
+                .ok()
+                .and_then(|summary| summary.daily.as_ref()),
+        );
         match delivery {
             Ok(report) => {
                 print_notification_errors(&report);
@@ -292,11 +280,56 @@ fn main() -> Result<()> {
 
     match result {
         Err(error) => Err(error),
-        Ok(_) if config.notifications.fail_on_error && notification_error.is_some() => {
+        Ok(_) if notifier.notifications.fail_on_error && notification_error.is_some() => {
             Err(anyhow!(notification_error.unwrap()))
         }
         Ok(_) => Ok(()),
     }
+}
+
+fn deliver_notice(
+    config: &Config,
+    primary: Option<&Config>,
+    command: &str,
+    event: DeliveryEvent,
+    notice: &Notice,
+    environment: &Path,
+    daily: Option<&Notice>,
+) -> Result<NotificationReport> {
+    // Preserve the failure and recovery transition even if policy validation
+    // failed. Invalid paths still allow a direct alert without touching state.
+    let history = state_path(
+        &config.settings.cache_file,
+        &format!("notifications-{command}"),
+    );
+    let paths = config.settings.validate_state_paths().and_then(|_| {
+        if let Some(main) = primary {
+            let lock = state_path(&history, "lock");
+            for path in [&main.settings.cache_file, &main.settings.lock_file] {
+                if path == &history || path == &lock {
+                    bail!("monitor history conflicts with {}", path.display());
+                }
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = paths {
+        eprintln!("NOTIFICATION WARNING: history unavailable: {error:#}");
+        return notification::deliver_with_environment_file(
+            &config.notifications,
+            event,
+            notice,
+            environment,
+        );
+    }
+    notification::deliver_run(
+        &config.notifications,
+        event,
+        notice,
+        environment,
+        &history,
+        daily,
+    )
 }
 
 fn run_zfs_command(cli: &Cli, config: &Config) -> Result<RunSummary> {
@@ -666,17 +699,12 @@ fn probe_health(
         let Some(kind) = snapshot_kind(&settings.snapshot_prefix, &snapshot.name) else {
             continue;
         };
-        if snapshot.created > now.timestamp() + CLOCK_TOLERANCE {
-            bail!(
-                "future snapshot creation time for {}@{}",
-                snapshot.dataset,
-                snapshot.name
-            );
-        }
-        let time = latest
+        let newest = latest
             .entry((snapshot.dataset.as_str(), kind))
-            .or_insert(snapshot.created);
-        *time = (*time).max(snapshot.created);
+            .or_insert(snapshot);
+        if snapshot.created > newest.created {
+            *newest = snapshot;
+        }
     }
     for dataset in &datasets {
         if !dataset.policy.autosnap {
@@ -688,7 +716,19 @@ fn probe_health(
             }
             let boundary =
                 most_recent_preferred(kind, &dataset.policy, threshold, settings.timezone)?;
-            let created = latest.get(&(dataset.name.as_str(), kind)).copied();
+            // Discovery also lists descendants outside non-recursive policies.
+            // Only snapshots for the enabled schedules above affect health.
+            let newest = latest.get(&(dataset.name.as_str(), kind));
+            if let Some(snapshot) = newest
+                && snapshot.created > now.timestamp() + CLOCK_TOLERANCE
+            {
+                bail!(
+                    "future snapshot creation time for {}@{}",
+                    snapshot.dataset,
+                    snapshot.name
+                );
+            }
+            let created = newest.map(|snapshot| snapshot.created);
             if created.is_none_or(|time| time < boundary.timestamp()) {
                 report.errors.push(format!(
                     "{} has no {kind} snapshot since {boundary}",

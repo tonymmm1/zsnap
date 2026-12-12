@@ -881,6 +881,7 @@ fn calls_for(path: &std::path::Path, command: &str) -> usize {
 
 fn run_cli(config: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_zsnap"))
+        .env_remove("ZSNAP_FIXTURE_UNSET_D37D0A2")
         .arg("--config")
         .arg(config)
         .args(args)
@@ -1150,6 +1151,171 @@ esac
         fs::read_to_string(calls).unwrap(),
         "freeze\nsnapshot\nthaw\n"
     );
+}
+
+#[test]
+fn policy_failure_keeps_delivery_history_until_the_next_run() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let notices = FAILURE_ONLY.replace("fail_on_error=true", "persist_failures=true");
+    let cfg = fake_host(
+        path,
+        LISTING_ZFS,
+        &format!("{notices}\n[tank]\nhourly_min=60\n"),
+    );
+    let history = path.join("zsnap.cache.notifications-run");
+    let failed = run_cli(&cfg, &["run"]);
+    assert!(!failed.status.success());
+    assert!(!path.join("zsnap.lock").exists());
+    let state: Value = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+    let pending = &state["discord:mock"]["pending"];
+    assert_eq!(pending["tries"], 1);
+    assert!(pending["message"].as_str().unwrap().contains("hourly_min"));
+
+    let cfg = fake_host(path, LISTING_ZFS, &format!("{notices}\n[tank]\n"));
+    let repaired = run_cli(&cfg, &["run"]);
+    assert!(repaired.status.success(), "{repaired:?}");
+    let state: Value = serde_json::from_slice(&fs::read(history).unwrap()).unwrap();
+    assert_eq!(state["discord:mock"]["failed"], false);
+    assert_eq!(state["discord:mock"]["pending"]["tries"], 2);
+}
+
+#[test]
+fn invalid_state_paths_never_overwrite_the_run_lock_for_an_alert() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let notices = FAILURE_ONLY.replace("fail_on_error=true", "persist_failures=true");
+    let cfg = fake_host(path, LISTING_ZFS, &format!("{notices}\n[tank]\n"));
+    let lock = path.join("zsnap.cache.notifications-run");
+    let config = fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("zsnap.lock", "zsnap.cache.notifications-run");
+    fs::write(&cfg, config).unwrap();
+    fs::write(&lock, "untouched").unwrap();
+    let failed = run_cli(&cfg, &["run"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("NOTIFICATION ERROR [discord:mock"));
+    assert_eq!(fs::read_to_string(lock).unwrap(), "untouched");
+}
+
+#[test]
+fn health_monitor_tracks_missing_malformed_and_invalid_configs_through_recovery() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let monitor = path.join("monitor.toml");
+    let history = path.join("monitor.cache.notifications-health");
+    fs::write(
+        &monitor,
+        format!(
+            r#"version=1
+[settings]
+cache_file="{}/monitor.cache"
+[notifications]
+persist_failures=true
+[[notifications.webhooks]]
+name="mock"
+kind="discord"
+url_env="ZSNAP_FIXTURE_UNSET_D37D0A2"
+events=["failure","recovery"]
+[[notifications.webhooks]]
+name="recovery"
+kind="discord"
+url_env="ZSNAP_FIXTURE_UNSET_D37D0A2"
+events=["recovery"]
+"#,
+            path.display()
+        ),
+    )
+    .unwrap();
+    let args = ["health", "--notify-config", monitor.to_str().unwrap()];
+    let cfg = fake_host(path, LISTING_ZFS, "[tank]\nautosnap=false\n");
+    let valid = fs::read_to_string(&cfg).unwrap();
+    assert!(run_cli(&cfg, &["run"]).status.success());
+    // A separate monitor may have valid paths of its own that overlap the
+    // primary config's runtime files. Direct alerts should still work.
+    let lock = path.join("monitor.cache.notifications-health.lock");
+    fs::write(&lock, "unchanged").unwrap();
+    fs::write(
+        &cfg,
+        valid.replace("zsnap.lock", "monitor.cache.notifications-health.lock") + "hourly_min=60\n",
+    )
+    .unwrap();
+    let failed = run_cli(&cfg, &args);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("NOTIFICATION ERROR [discord:mock"));
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "unchanged");
+    assert!(!history.exists());
+    fs::remove_file(&lock).unwrap();
+    for broken in [
+        None,
+        Some("secret_fixture = ["),
+        Some("version=1\n[tank]\nhourly_min=60\n"),
+    ] {
+        if let Some(contents) = broken {
+            fs::write(&cfg, contents).unwrap();
+        } else {
+            fs::remove_file(&cfg).unwrap();
+        }
+        let failed = run_cli(&cfg, &args);
+        assert!(!failed.status.success());
+        let state: Value = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(state["discord:mock"]["pending"]["failure"], true);
+        assert!(!state.to_string().contains("secret_fixture"));
+        assert_eq!(state["discord:recovery"]["failed"], true);
+
+        fs::write(&cfg, &valid).unwrap();
+        let restored = run_cli(&cfg, &args);
+        assert!(restored.status.success(), "{restored:?}");
+        let state: Value = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(state["discord:mock"]["pending"]["tries"], 2);
+        assert_eq!(state["discord:recovery"]["pending"]["failure"], false);
+        assert!(
+            state["discord:recovery"]["pending"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("recovered")
+        );
+        fs::remove_file(&history).unwrap();
+    }
+}
+
+#[test]
+fn health_checks_clock_skew_only_for_enabled_dataset_schedules() {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let listing = r#"#!/bin/sh
+case "$*" in
+  *filesystem*) printf 'tank\t-\ntank/data\t-\n' ;;
+  *snapshot*)
+    printf 'tank@autosnap_2025-01-01_00:00:00_hourly\t%s\tyes\t0\t-\t1\n' "$(date +%s)"
+    printf 'tank@autosnap_2099-01-01_00:00:00_daily\t4070908800\t-\t0\t-\t2\n'
+    printf 'tank/data@autosnap_2099-01-01_00:00:00_hourly\t4070908800\tyes\t0\t-\t3\n' ;;
+esac
+"#;
+    fs::write(
+        path.join("zsnap.cache.last-run"),
+        serde_json::to_vec(&chrono::Utc::now()).unwrap(),
+    )
+    .unwrap();
+    for (extra, expected) in [
+        ("recursive=false", true),
+        ("recursive=true\n[tank/data]\nautosnap=false", true),
+        ("recursive=true", false),
+    ] {
+        let cfg = fake_host(
+            path,
+            listing,
+            &format!("[tank]\nhourly=1\ndaily=0\nmonthly=0\n{extra}\n"),
+        );
+        let out = run_cli(&cfg, &["health", "--json"]);
+        assert_eq!(out.status.success(), expected, "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if expected {
+            assert_eq!(report["coverage"].as_array().unwrap().len(), 1);
+        } else {
+            assert!(report["errors"][0].as_str().unwrap().contains("tank/data@"));
+        }
+    }
 }
 
 #[test]

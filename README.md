@@ -336,6 +336,8 @@ run heartbeat and see each enabled schedule's latest live recovery point. The
 default grace period is 2,400 seconds. The check requires a complete run within
 that window and a compatible snapshot since each schedule's most recent boundary
 as of 2,400 seconds ago, including each descendant of a recursive snapshot root.
+Clock checks follow the same scope. A future timestamp on an excluded child
+or a disabled schedule does not trigger a health alert.
 Adjust `--grace-seconds` for the actual timer interval and expected run duration.
 Health probes cap each ZFS command at 60 seconds.
 
@@ -344,8 +346,12 @@ and 52. Enable it with `sudo systemctl enable --now zsnap-health.timer` when
 ready. A missing or invalid main config makes the check fail. To send alerts
 even if that file cannot be parsed, configure the health service to add
 `--notify-config /etc/zsnap/monitor.toml`. This separate file needs
-`version = 1` and a valid notifications section. Keep external monitoring of
-the host and the health job itself for failures that prevent either from running.
+`version = 1` and a valid notifications section. The monitor uses its own
+`settings.cache_file` (default `/var/lib/zsnap/zsnap.cache`) to locate alert
+history across failures and repairs. Enable `persist_failures` in the monitor
+file to retry undelivered alerts. The run heartbeat still comes from the main
+config. Monitor the host and health job externally for failures that prevent
+either from running.
 
 `./install.sh --static` builds and installs a musl-linked static binary and asks
 rustup to add the current architecture's musl target.
@@ -549,6 +555,9 @@ kind and command is retained for up to 24 hours or eight failed deliveries.
 Repeated failures replace the diagnostic. Delivery history is stored beside
 the cache in mode-0600 files. It can contain rendered error details. Keep webhook
 names unique and stable. The default remains in-process retries only.
+Policy validation failures use the same delivery history when the notification
+settings and state paths are valid. If the history path conflicts with a run
+lock or is unavailable, zsnap warns and attempts direct delivery.
 
 Webhook URLs are bearer secrets. The installer creates the TOML configuration and
 `/etc/zsnap/webhooks.env` with mode `0600`. Direct `url` values are supported, but

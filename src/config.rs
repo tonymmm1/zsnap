@@ -850,6 +850,14 @@ impl Settings {
             "settings.zfs_timeout is too large"
         );
         validate_batch_sizes(self.snapshot_batch_size, self.prune_batch_size, "settings")?;
+        self.validate_state_paths()?;
+        ensure_nonempty_path(&self.zfs_command, "settings.zfs_command")?;
+        ensure_nonempty_path(&self.zpool_command, "settings.zpool_command")?;
+        Ok(())
+    }
+
+    /// Delivery history can still be used when the snapshot policy is invalid.
+    pub fn validate_state_paths(&self) -> Result<()> {
         ensure_nonempty_path(&self.lock_file, "settings.lock_file")?;
         ensure_nonempty_path(&self.cache_file, "settings.cache_file")?;
         ensure!(
@@ -868,8 +876,6 @@ impl Settings {
                     }),
             "settings.lock_file conflicts with a heartbeat or notification file"
         );
-        ensure_nonempty_path(&self.zfs_command, "settings.zfs_command")?;
-        ensure_nonempty_path(&self.zpool_command, "settings.zpool_command")?;
         ensure!(
             self.lock_file.file_name().is_some(),
             "settings.lock_file must name a file, not a directory"
