@@ -172,7 +172,17 @@ fn deliver_with_policy(
         });
     }
 
+    #[expect(
+        deprecated,
+        reason = "ring lacks post-quantum support but preserves portable musl builds with host cc"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(provider.into())
+                .build(),
+        )
         .timeout_global(Some(Duration::from_secs(config.timeout_seconds)))
         .https_only(transport_policy.https_only())
         .max_redirects(3)
@@ -751,12 +761,13 @@ mod tests {
                     let mut request = [0_u8; 2_048];
                     let _ = stream.read(&mut request).unwrap();
                     thread::sleep(Duration::from_millis(100));
+                    // The client can start its next request as soon as it sees the response.
+                    active.fetch_sub(1, Ordering::SeqCst);
                     stream
                         .write_all(
                             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         )
                         .unwrap();
-                    active.fetch_sub(1, Ordering::SeqCst);
                 }));
             }
             for handler in handlers {
