@@ -12,6 +12,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # The ref of dtolnay/rust-toolchain is the toolchain version (our MSRV), not an action version.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
     groups:
       actions:
         patterns: ["*"]
