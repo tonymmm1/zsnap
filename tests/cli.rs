@@ -368,6 +368,55 @@ fn notify_test_requires_an_enabled_target() {
 }
 
 #[test]
+fn notify_test_starts_a_tls_handshake_and_handles_a_silent_peer() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let directory = tempdir().unwrap();
+    let config = directory.path().join("zsnap.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"version = 1
+[notifications]
+timeout_seconds = 1
+max_attempts = 1
+[[notifications.webhooks]]
+name = "storage-discord"
+kind = "discord"
+url = "https://{address}/hook"
+"#
+        ),
+    )
+    .unwrap();
+
+    // Leave the connection queued until the client times out. Ignore proxy settings.
+    let output = Command::new(env!("CARGO_BIN_EXE_zsnap"))
+        .env_clear()
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--json",
+            "notify-test",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(report["deliveries"][0]["error"], "request timed out");
+
+    listener.set_nonblocking(true).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut header = [0; 6];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(header[0], 0x16, "expected a TLS handshake record");
+    assert_eq!(header[5], 0x01, "expected a ClientHello");
+}
+
+#[test]
 fn notify_test_loads_the_environment_file_next_to_the_config() {
     let directory = tempdir().unwrap();
     let config = directory.path().join("zsnap.toml");
