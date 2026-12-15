@@ -1,0 +1,12 @@
+[Unit]
+Description=Check zsnap run and snapshot freshness
+After=zfs.target network-online.target
+Wants=zfs.target network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/zsnap/webhooks.env
+ExecStart=/usr/local/sbin/zsnap --config /etc/zsnap/zsnap.toml health
+TimeoutStartSec=10min
+UMask=0077
+Nice=10

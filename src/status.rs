@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
+use std::ops::Bound::{Included, Unbounded};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -61,52 +62,48 @@ impl StatusCache {
         inventory_scan: Duration,
         completed_plan: Option<&Plan>,
     ) -> Self {
-        let mut dataset_names = inventory.datasets.clone();
-        let mut snapshot_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut snapshot_counts: BTreeMap<&str, (usize, usize)> = inventory
+            .datasets
+            .iter()
+            .map(|name| (name.as_str(), (0, 0)))
+            .collect();
         for snapshot in &inventory.snapshots {
-            dataset_names.insert(snapshot.dataset.clone());
-            let counts = snapshot_counts.entry(snapshot.dataset.clone()).or_default();
+            let counts = snapshot_counts.entry(&snapshot.dataset).or_default();
             counts.0 += 1;
             counts.1 += usize::from(snapshot.managed);
         }
 
         if let Some(plan) = completed_plan {
             for action in &plan.snapshots {
-                dataset_names.insert(action.dataset.clone());
-                let descendant_prefix = format!("{}/", action.dataset);
-                let targets = dataset_names
-                    .iter()
-                    .filter(|dataset| {
-                        **dataset == action.dataset
-                            || (action.recursive && dataset.starts_with(&descendant_prefix))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for dataset in targets {
-                    let counts = snapshot_counts.entry(dataset).or_default();
+                let update = |counts: &mut (usize, usize)| {
                     counts.0 += action.names.len();
                     counts.1 += action.names.len();
+                };
+                update(snapshot_counts.entry(&action.dataset).or_default());
+                if action.recursive {
+                    let prefix = format!("{}/", action.dataset);
+                    for (_, counts) in snapshot_counts
+                        .range_mut::<str, _>((Included(prefix.as_str()), Unbounded))
+                        .take_while(|(name, _)| name.starts_with(&prefix))
+                    {
+                        update(counts);
+                    }
                 }
             }
             for action in &plan.prunes {
-                dataset_names.insert(action.dataset.clone());
-                let counts = snapshot_counts.entry(action.dataset.clone()).or_default();
+                let counts = snapshot_counts.entry(&action.dataset).or_default();
                 counts.0 = counts.0.saturating_sub(action.names.len());
                 counts.1 = counts.1.saturating_sub(action.names.len());
             }
         }
 
-        let datasets = dataset_names
+        let datasets = snapshot_counts
             .into_iter()
-            .map(|name| {
-                let (snapshot_count, managed_snapshots) =
-                    snapshot_counts.get(&name).copied().unwrap_or_default();
-                DatasetStatus {
-                    pool: Inventory::pool_for_dataset(&name).to_owned(),
-                    name,
-                    snapshots: snapshot_count,
-                    managed_snapshots,
-                }
+            .map(|(name, (snapshots, managed_snapshots))| DatasetStatus {
+                pool: Inventory::pool_for_dataset(name).to_owned(),
+                name: name.to_owned(),
+                snapshots,
+                managed_snapshots,
             })
             .collect::<Vec<_>>();
 
@@ -180,79 +177,94 @@ impl StatusCache {
 
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
         self.validate()?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let parent_existed = parent.exists();
-        fs::create_dir_all(parent).with_context(|| {
+        write_json_atomic(path, self)
+    }
+}
+
+pub fn state_path(cache: &Path, suffix: &str) -> PathBuf {
+    let mut name = cache.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    name.into()
+}
+
+pub fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_existed = parent.exists();
+    fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "failed to create status cache directory {}",
+            parent.display()
+        )
+    })?;
+    if !parent_existed {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o750)).with_context(|| {
             format!(
-                "failed to create status cache directory {}",
+                "failed to set status cache directory permissions on {}",
                 parent.display()
             )
         })?;
-        if !parent_existed {
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o750)).with_context(|| {
+    }
+
+    let file_name = path
+        .file_name()
+        .context("status cache path must name a file")?
+        .to_string_lossy();
+    let nonce = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let temporary = parent.join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
+    let result = (|| -> Result<()> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .with_context(|| {
                 format!(
-                    "failed to set status cache directory permissions on {}",
+                    "failed to create temporary status cache {}",
+                    temporary.display()
+                )
+            })?;
+        let mut writer = BufWriter::new(&file);
+        serde_json::to_writer_pretty(&mut writer, value).with_context(|| {
+            format!(
+                "failed to serialize temporary status cache {}",
+                temporary.display()
+            )
+        })?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        file.sync_all().with_context(|| {
+            format!(
+                "failed to synchronize temporary status cache {}",
+                temporary.display()
+            )
+        })?;
+        fs::rename(&temporary, path).with_context(|| {
+            format!(
+                "failed to atomically replace status cache {}",
+                path.display()
+            )
+        })?;
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .with_context(|| {
+                format!(
+                    "failed to synchronize status cache directory {}",
                     parent.display()
                 )
             })?;
-        }
-
-        let file_name = path
-            .file_name()
-            .context("status cache path must name a file")?
-            .to_string_lossy();
-        let nonce = Utc::now().timestamp_nanos_opt().unwrap_or_default();
-        let temporary = parent.join(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
-        let result = (|| -> Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .with_context(|| {
-                    format!(
-                        "failed to create temporary status cache {}",
-                        temporary.display()
-                    )
-                })?;
-            serde_json::to_writer_pretty(&mut file, self).with_context(|| {
-                format!(
-                    "failed to serialize temporary status cache {}",
-                    temporary.display()
-                )
-            })?;
-            file.write_all(b"\n")?;
-            file.sync_all().with_context(|| {
-                format!(
-                    "failed to synchronize temporary status cache {}",
-                    temporary.display()
-                )
-            })?;
-            fs::rename(&temporary, path).with_context(|| {
-                format!(
-                    "failed to atomically replace status cache {}",
-                    path.display()
-                )
-            })?;
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .with_context(|| {
-                    format!(
-                        "failed to synchronize status cache directory {}",
-                        parent.display()
-                    )
-                })?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
+    result
+}
 
+impl StatusCache {
     /// Rejects caches written in another format version. The file is only ever written
     /// by zsnap itself, and `deny_unknown_fields` already catches structural damage.
     pub fn validate(&self) -> Result<()> {
@@ -299,11 +311,14 @@ mod tests {
                 pool: "tank".to_owned(),
                 dataset: "tank".to_owned(),
                 recursive: true,
+                descendants: 2,
                 names: vec!["new".to_owned()],
                 kinds: vec![],
                 policy: policy.clone(),
             }],
             prunes: vec![PruneAction {
+                guids: Default::default(),
+                zero_retention: vec![],
                 pool: "tank".to_owned(),
                 dataset: "tank/a".to_owned(),
                 names: vec!["old".to_owned()],
@@ -349,6 +364,8 @@ mod tests {
 
     fn snapshot(dataset: &str, name: &str, managed: bool) -> Snapshot {
         Snapshot {
+            guid: 1,
+            nonstandard_marker: false,
             dataset: dataset.to_owned(),
             name: name.to_owned(),
             created: 0,

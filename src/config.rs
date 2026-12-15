@@ -71,6 +71,7 @@ pub struct Notifications {
     pub max_attempts: u32,
     pub retry_backoff_milliseconds: u64,
     pub fail_on_error: bool,
+    pub persist_failures: bool,
     pub webhooks: Vec<WebhookConfig>,
 }
 
@@ -84,6 +85,7 @@ impl Default for Notifications {
             max_attempts: 3,
             retry_backoff_milliseconds: 500,
             fail_on_error: false,
+            persist_failures: false,
             webhooks: Vec::new(),
         }
     }
@@ -163,6 +165,8 @@ impl fmt::Display for WebhookKind {
 pub enum WebhookEvent {
     Failure,
     Success,
+    Recovery,
+    Daily,
 }
 
 fn default_webhook_events() -> Vec<WebhookEvent> {
@@ -232,6 +236,9 @@ impl<'de> Deserialize<'de> for ScheduleTimezone {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatasetConfig {
+    /// Explicitly allow an offline dataset without losing required coverage.
+    #[serde(default)]
+    pub optional: bool,
     #[serde(default, alias = "use_template")]
     pub use_templates: Vec<String>,
     #[serde(default)]
@@ -453,6 +460,12 @@ impl Policy {
 
     pub fn validate(&self, context: &str) -> Result<()> {
         ensure!(
+            std::time::Instant::now()
+                .checked_add(Duration::from_secs(self.script_timeout))
+                .is_some(),
+            "{context}: script_timeout is too large"
+        );
+        ensure!(
             (1..=60).contains(&self.frequent_period) && 60 % self.frequent_period == 0,
             "{context}: frequent_period must be a divisor of 60 between 1 and 60"
         );
@@ -487,6 +500,13 @@ impl Policy {
         ensure!(
             (1..=31).contains(&self.yearly_mday),
             "{context}: yearly_mday must be 1..31"
+        );
+        // A leap year permits the documented February 29 fallback.
+        ensure!(
+            chrono::NaiveDate::from_ymd_opt(2000, self.yearly_mon, self.yearly_mday).is_some(),
+            "{context}: invalid yearly schedule date {}/{}",
+            self.yearly_mon,
+            self.yearly_mday
         );
         ensure!(
             self.yearly_hour <= 23,
@@ -550,6 +570,7 @@ impl Config {
             policy.validate(&format!("template {name:?}"))?;
         }
 
+        let mut inherited: BTreeMap<&str, Policy> = BTreeMap::new();
         for (dataset, section) in &self.datasets {
             validate_dataset_name(dataset)?;
             if section.process_children_only && section.recursive == Recursion::None {
@@ -560,15 +581,16 @@ impl Config {
                     "dataset {dataset:?}: process_children_only cannot be combined with recursive = \"zfs\""
                 );
             }
-            let mut policy = Policy::default();
-            for template in &section.use_templates {
-                let patch = self.templates.get(template).with_context(|| {
-                    format!("dataset {dataset:?} references unknown template {template:?}")
-                })?;
-                policy.apply(patch);
+            // BTreeMap visits parents before children. Include recursive ancestors
+            // even in offline checks so split month/day overrides are validated.
+            let base = dataset
+                .match_indices('/')
+                .rev()
+                .find_map(|(pos, _)| inherited.get(&dataset[..pos]));
+            let policy = self.effective_policy(dataset, base)?;
+            if section.recursive != Recursion::None {
+                inherited.insert(dataset.as_str(), policy);
             }
-            policy.apply(&section.policy);
-            policy.validate(&format!("dataset {dataset:?}"))?;
         }
 
         let atomic_roots: Vec<_> = self
@@ -595,9 +617,13 @@ impl Config {
             .with_context(|| format!("missing dataset section {dataset:?}"))?;
         let mut policy = base.cloned().unwrap_or_default();
         for template in &section.use_templates {
-            policy.apply(&self.templates[template]);
+            let patch = self.templates.get(template).with_context(|| {
+                format!("dataset {dataset:?} references unknown template {template:?}")
+            })?;
+            policy.apply(patch);
         }
         policy.apply(&section.policy);
+        policy.validate(&format!("dataset {dataset:?}"))?;
         Ok(policy)
     }
 }
@@ -817,11 +843,39 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<()> {
+        ensure!(
+            std::time::Instant::now()
+                .checked_add(Duration::from_secs(self.zfs_timeout))
+                .is_some(),
+            "settings.zfs_timeout is too large"
+        );
         validate_batch_sizes(self.snapshot_batch_size, self.prune_batch_size, "settings")?;
-        ensure_nonempty_path(&self.lock_file, "settings.lock_file")?;
-        ensure_nonempty_path(&self.cache_file, "settings.cache_file")?;
+        self.validate_state_paths()?;
         ensure_nonempty_path(&self.zfs_command, "settings.zfs_command")?;
         ensure_nonempty_path(&self.zpool_command, "settings.zpool_command")?;
+        Ok(())
+    }
+
+    /// Delivery history can still be used when the snapshot policy is invalid.
+    pub fn validate_state_paths(&self) -> Result<()> {
+        ensure_nonempty_path(&self.lock_file, "settings.lock_file")?;
+        ensure_nonempty_path(&self.cache_file, "settings.cache_file")?;
+        ensure!(
+            self.lock_file != self.cache_file,
+            "settings.lock_file and settings.cache_file must be different"
+        );
+        let sidecar = |suffix: &str| crate::status::state_path(&self.cache_file, suffix);
+        ensure!(
+            self.lock_file != sidecar("last-run")
+                && ["run", "snapshot", "prune", "health"]
+                    .iter()
+                    .all(|command| {
+                        let history = sidecar(&format!("notifications-{command}"));
+                        self.lock_file != history
+                            && self.lock_file != crate::status::state_path(&history, "lock")
+                    }),
+            "settings.lock_file conflicts with a heartbeat or notification file"
+        );
         ensure!(
             self.lock_file.file_name().is_some(),
             "settings.lock_file must name a file, not a directory"
@@ -1179,6 +1233,23 @@ prune_batch_size = 129
                 .to_string()
                 .contains("prune_batch_size must be between 1 and 128")
         );
+    }
+
+    #[test]
+    fn rejects_runtime_state_overlapping_the_run_lock() {
+        for path in [
+            "state",
+            "state.last-run",
+            "state.notifications-health",
+            "state.notifications-run.lock",
+        ] {
+            let settings = Settings {
+                cache_file: "state".into(),
+                lock_file: path.into(),
+                ..Settings::default()
+            };
+            assert!(settings.validate().is_err(), "{path}");
+        }
     }
 
     #[test]

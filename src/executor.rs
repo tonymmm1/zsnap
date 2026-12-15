@@ -12,13 +12,15 @@ use crate::config::Settings;
 use crate::parallel::map_bounded;
 use crate::planner::{Plan, PruneAction, SnapshotAction};
 use crate::process::{output_with_timeout, wait_with_timeout};
-use crate::zfs::MANAGED_PROPERTY;
+use crate::zfs::{MANAGED_PROPERTY, current_snapshots};
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ExecutionReport {
     pub dry_run: bool,
     pub snapshots_created: usize,
     pub snapshots_pruned: usize,
+    pub warnings: Vec<String>,
+    pub missing_datasets: Vec<String>,
     pub errors: Vec<String>,
     pub logs: Vec<String>,
 }
@@ -38,6 +40,8 @@ struct PoolWork {
 
 #[derive(Debug, Default)]
 struct PoolResult {
+    halted: bool,
+    hook_started: Option<Instant>,
     pool: String,
     snapshots_created: usize,
     snapshots_pruned: usize,
@@ -87,10 +91,13 @@ pub fn execute(
         settings.max_parallel_pools.min(work.len())
     };
     // Results come back in input order, which is already sorted by pool name.
-    let results = map_bounded(work, thread_count, "zsnap-pool", |pool_work| {
-        execute_pool(pool_work, settings, dry_run, verbose)
-    })
-    .context("failed to create the pool execution thread set")?;
+    let run = |pool_work| execute_pool(pool_work, settings, dry_run, verbose);
+    let results = if thread_count == 1 {
+        work.into_iter().map(run).collect()
+    } else {
+        map_bounded(work, thread_count, "zsnap-pool", run)
+            .context("failed to create the pool execution thread set")?
+    };
 
     let mut report = ExecutionReport {
         dry_run,
@@ -133,6 +140,9 @@ fn execute_pool(work: PoolWork, settings: &Settings, dry_run: bool, verbose: boo
     execute_snapshot_batches(&batchable_regular, false, settings, dry_run, &mut result);
     execute_snapshot_batches(&batchable_recursive, true, settings, dry_run, &mut result);
     for action in hooked {
+        if result.halted {
+            break;
+        }
         execute_hooked_snapshot(&action, settings, dry_run, &mut result);
     }
     let snapshot_elapsed = snapshot_started.elapsed();
@@ -141,6 +151,9 @@ fn execute_pool(work: PoolWork, settings: &Settings, dry_run: bool, verbose: boo
     // configured count, and on a full pool pruning is what lets snapshots succeed again.
     let prune_started = Instant::now();
     for action in work.prunes {
+        if result.halted {
+            break;
+        }
         if action.policy.has_prune_hooks() {
             execute_hooked_prunes(&action, settings, dry_run, &mut result);
         } else {
@@ -194,12 +207,21 @@ fn execute_snapshot_batches(
                 action
                     .names
                     .get(name_index)
-                    .map(|name| format!("{}@{name}", action.dataset))
+                    .map(|name| (format!("{}@{name}", action.dataset), 1 + action.descendants))
             })
             .collect::<Vec<_>>();
         for chunk in targets.chunks(settings.snapshot_batch_size) {
-            match run_zfs(settings, &snapshot_args(recursive, chunk), dry_run, result) {
-                Ok(()) => result.snapshots_created += chunk.len(),
+            if result.halted {
+                return;
+            }
+            let batch = chunk
+                .iter()
+                .map(|(target, _)| target.clone())
+                .collect::<Vec<_>>();
+            match run_zfs(settings, &snapshot_args(recursive, &batch), dry_run, result) {
+                Ok(()) => {
+                    result.snapshots_created += chunk.iter().map(|(_, count)| count).sum::<usize>()
+                }
                 // A multi-target snapshot is all-or-nothing, so one dataset that cannot
                 // be snapshotted fails the whole batch. Retry each target on its own so
                 // only that dataset is affected.
@@ -210,10 +232,13 @@ fn execute_snapshot_batches(
                         chunk.len(),
                         failure.message
                     ));
-                    for target in chunk {
+                    for (target, count) in chunk {
+                        if result.halted {
+                            return;
+                        }
                         let args = snapshot_args(recursive, std::slice::from_ref(target));
                         match run_zfs(settings, &args, dry_run, result) {
-                            Ok(()) => result.snapshots_created += 1,
+                            Ok(()) => result.snapshots_created += count,
                             Err(failure) => result.errors.push(failure.message),
                         }
                     }
@@ -245,6 +270,7 @@ fn execute_hooked_snapshot(
         pre_failure: false,
     };
 
+    let hook_started = Instant::now();
     let pre_succeeded = if action.policy.pre_snapshot_script.is_empty() {
         true
     } else {
@@ -262,13 +288,18 @@ fn execute_hooked_snapshot(
             action.pool, action.dataset
         ));
     } else {
+        result.hook_started = Some(hook_started);
         for name in &action.names {
+            if result.halted {
+                break;
+            }
             let target = format!("{}@{name}", action.dataset);
             let args = snapshot_args(action.recursive, std::slice::from_ref(&target));
             if invoke_zfs(settings, &args, dry_run, result) {
-                result.snapshots_created += 1;
+                result.snapshots_created += 1 + action.descendants;
             }
         }
+        result.hook_started = None;
     }
 
     if !action.policy.post_snapshot_script.is_empty()
@@ -289,6 +320,38 @@ fn execute_hooked_snapshot(
     }
 }
 
+fn verify_prune(
+    action: &PruneAction,
+    names: &[String],
+    settings: &Settings,
+    dry_run: bool,
+    result: &mut PoolResult,
+) -> bool {
+    if dry_run {
+        return true;
+    }
+    let checked = match current_snapshots(settings, &action.dataset) {
+        Ok(snapshots) => action.revalidate(
+            names,
+            &snapshots,
+            &settings.snapshot_prefix,
+            chrono::Utc::now().timestamp(),
+        ),
+        Err(error) => {
+            result.halted = true;
+            Err(error)
+        }
+    };
+    if let Err(error) = checked {
+        result.errors.push(format!(
+            "[{}] refused prune batch on {}: {error:#}",
+            action.pool, action.dataset
+        ));
+        return false;
+    }
+    true
+}
+
 fn execute_prune_batches(
     action: &PruneAction,
     settings: &Settings,
@@ -296,6 +359,12 @@ fn execute_prune_batches(
     result: &mut PoolResult,
 ) {
     for names in action.names.chunks(settings.prune_batch_size) {
+        if result.halted {
+            break;
+        }
+        if !verify_prune(action, names, settings, dry_run, result) {
+            continue;
+        }
         let target = format!("{}@{}", action.dataset, names.join(","));
         let args = [OsString::from("destroy"), OsString::from(target)];
         if invoke_zfs(settings, &args, dry_run, result) {
@@ -311,6 +380,9 @@ fn execute_hooked_prunes(
     result: &mut PoolResult,
 ) {
     for name in &action.names {
+        if result.halted {
+            break;
+        }
         let environment = HookEnvironment {
             script: "prune",
             target: &action.dataset,
@@ -331,6 +403,15 @@ fn execute_hooked_prunes(
                 "[{}] pre-pruning hook failed for {}@{}; prune skipped",
                 action.pool, action.dataset, name
             ));
+            continue;
+        }
+        if !verify_prune(
+            action,
+            std::slice::from_ref(name),
+            settings,
+            dry_run,
+            result,
+        ) {
             continue;
         }
         let args = [
@@ -401,9 +482,29 @@ fn run_zfs(
         return Ok(());
     }
     result.logs.push(format!("[{}] RUN {command}", result.pool));
-    let timeout = settings.zfs_timeout();
-    match output_with_timeout(Command::new(&settings.zfs_command).args(args), timeout) {
+    let timeout = settings
+        .zfs_timeout()
+        .map(|limit| match result.hook_started {
+            Some(started) => limit.saturating_sub(started.elapsed()),
+            None => limit,
+        });
+    let output = if timeout == Some(Duration::ZERO) {
+        Ok(None)
+    } else {
+        output_with_timeout(Command::new(&settings.zfs_command).args(args), timeout)
+    };
+    if !matches!(&output, Ok(Some(output)) if output.status.code().is_some()) {
+        result.halted = true;
+    }
+    match output {
         Ok(Some(output)) if output.status.success() => Ok(()),
+        Ok(Some(output)) if output.status.code().is_none() => Err(failure(
+            format!(
+                "[{}] {command} terminated by {}, outcome unknown, stopping pool work",
+                result.pool, output.status
+            ),
+            false,
+        )),
         Ok(Some(output)) => Err(failure(
             format!(
                 "[{}] {command} failed with {}: {}",
@@ -415,9 +516,8 @@ fn run_zfs(
         )),
         Ok(None) => Err(failure(
             format!(
-                "[{}] {command} timed out after {}s (settings.zfs_timeout)",
-                result.pool,
-                timeout.unwrap_or_default().as_secs()
+                "[{}] {command} timed out after {}s (settings.zfs_timeout), outcome unknown, stopping pool work",
+                result.pool, settings.zfs_timeout
             ),
             false,
         )),
@@ -603,9 +703,45 @@ mod tests {
             pool: "tank".to_owned(),
             dataset: dataset.to_owned(),
             recursive: false,
+            descendants: 0,
             names: vec![name.to_owned()],
             kinds: vec![],
             policy: policy.clone(),
+        }
+    }
+
+    fn prune_fixture(script: &Path, mut policy: Policy, count: usize) -> PruneAction {
+        let names: Vec<_> = (1..=count)
+            .map(|day| format!("autosnap_2020-01-{day:02}_00:00:00_hourly"))
+            .collect();
+        let mut get = String::from("#!/bin/sh\nif [ \"$1\" = get ]; then\n");
+        let mut guids = BTreeMap::new();
+        for (idx, name) in names.iter().enumerate() {
+            let guid = (idx + 1) as u64;
+            guids.insert(name.clone(), guid);
+            for (key, value) in [
+                ("creation", "100"),
+                (MANAGED_PROPERTY, "yes"),
+                ("userrefs", "0"),
+                ("clones", "-"),
+                ("guid", &guid.to_string()),
+            ] {
+                get.push_str(&format!(
+                    "printf 'tank/data@{name}\\t{key}\\t{value}\\tlocal\\n'\n"
+                ));
+            }
+        }
+        get.push_str("exit 0\nfi\n");
+        get.push_str(&fs::read_to_string(script).unwrap());
+        write_script(script, &get);
+        policy.hourly = 0;
+        PruneAction {
+            pool: "tank".to_owned(),
+            dataset: "tank/data".to_owned(),
+            names,
+            guids,
+            policy,
+            zero_retention: vec![],
         }
     }
 
@@ -630,6 +766,7 @@ mod tests {
                     pool: "tank".to_owned(),
                     dataset: "tank/a".to_owned(),
                     recursive: false,
+                    descendants: 0,
                     names: vec!["autosnap_a_hourly".to_owned()],
                     kinds: vec![],
                     policy: policy.clone(),
@@ -638,6 +775,7 @@ mod tests {
                     pool: "tank".to_owned(),
                     dataset: "tank/b".to_owned(),
                     recursive: false,
+                    descendants: 0,
                     names: vec!["autosnap_b_hourly".to_owned()],
                     kinds: vec![],
                     policy,
@@ -656,8 +794,11 @@ mod tests {
 
     #[test]
     fn verbose_execution_reports_snapshot_prune_and_pool_timings() {
+        let directory = tempdir().unwrap();
+        let script = directory.path().join("fake-zfs");
+        write_script(&script, "#!/bin/sh\nexit 0\n");
         let settings = Settings {
-            zfs_command: "/bin/true".into(),
+            zfs_command: script.clone(),
             ..Settings::default()
         };
         let policy = Policy::default();
@@ -666,16 +807,12 @@ mod tests {
                 pool: "tank".to_owned(),
                 dataset: "tank/data".to_owned(),
                 recursive: false,
+                descendants: 0,
                 names: vec!["autosnap_new_hourly".to_owned()],
                 kinds: vec![],
                 policy: policy.clone(),
             }],
-            prunes: vec![PruneAction {
-                pool: "tank".to_owned(),
-                dataset: "tank/data".to_owned(),
-                names: vec!["autosnap_old_hourly".to_owned()],
-                policy,
-            }],
+            prunes: vec![prune_fixture(&script, policy, 1)],
             ..Plan::default()
         };
 
@@ -712,6 +849,7 @@ mod tests {
                     pool: "tank".to_owned(),
                     dataset: "tank/a".to_owned(),
                     recursive: false,
+                    descendants: 0,
                     names: vec![
                         "autosnap_a_daily".to_owned(),
                         "autosnap_a_weekly".to_owned(),
@@ -724,6 +862,7 @@ mod tests {
                     pool: "tank".to_owned(),
                     dataset: "tank/b".to_owned(),
                     recursive: false,
+                    descendants: 0,
                     names: vec![
                         "autosnap_b_daily".to_owned(),
                         "autosnap_b_weekly".to_owned(),
@@ -772,6 +911,7 @@ mod tests {
                 pool: "tank".to_owned(),
                 dataset: "tank/data".to_owned(),
                 recursive: false,
+                descendants: 0,
                 names: vec![
                     "autosnap_data_daily".to_owned(),
                     "autosnap_data_weekly".to_owned(),
@@ -869,29 +1009,22 @@ mod tests {
         let snapshot_names = (0..3)
             .map(|index| format!("autosnap_{index:03}_{long_suffix}_hourly"))
             .collect::<Vec<_>>();
-        let prune_names = (0..3)
-            .map(|index| format!("autosnap_{index:03}_{long_suffix}_daily"))
-            .collect::<Vec<_>>();
         let policy = Policy::default();
         let plan = Plan {
             snapshots: vec![SnapshotAction {
                 pool: "tank".to_owned(),
                 dataset: "tank/data".to_owned(),
                 recursive: false,
+                descendants: 0,
                 names: snapshot_names,
                 kinds: vec![],
                 policy: policy.clone(),
             }],
-            prunes: vec![PruneAction {
-                pool: "tank".to_owned(),
-                dataset: "tank/data".to_owned(),
-                names: prune_names,
-                policy,
-            }],
+            prunes: vec![prune_fixture(&script, policy, 3)],
             ..Plan::default()
         };
         let settings = Settings {
-            zfs_command: script,
+            zfs_command: script.clone(),
             snapshot_batch_size: 2,
             prune_batch_size: 2,
             ..Settings::default()
@@ -921,18 +1054,13 @@ mod tests {
             ),
         );
         let settings = Settings {
-            zfs_command: script,
+            zfs_command: script.clone(),
             ..Settings::default()
         };
         let policy = Policy::default();
         let plan = Plan {
             snapshots: vec![snapshot_action("tank/data", "autosnap_new_hourly", &policy)],
-            prunes: vec![PruneAction {
-                pool: "tank".to_owned(),
-                dataset: "tank/data".to_owned(),
-                names: vec!["autosnap_old_hourly".to_owned()],
-                policy,
-            }],
+            prunes: vec![prune_fixture(&script, policy, 1)],
             ..Plan::default()
         };
         let report = execute(&plan, &settings, false, false).unwrap();
@@ -980,6 +1108,37 @@ mod tests {
             created.lines().collect::<Vec<_>>(),
             ["tank/a@autosnap_a_hourly", "tank/c@autosnap_c_hourly"]
         );
+    }
+
+    #[test]
+    fn a_signalled_batch_is_never_retried() {
+        let directory = tempdir().unwrap();
+        let script = directory.path().join("fake-zfs");
+        let log = directory.path().join("calls.log");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\necho attempt >> '{}'\nkill -TERM $$\n",
+                log.display()
+            ),
+        );
+        let settings = Settings {
+            zfs_command: script.clone(),
+            ..Settings::default()
+        };
+        let policy = Policy::default();
+        let plan = Plan {
+            snapshots: vec![
+                snapshot_action("tank/a", "autosnap_a_hourly", &policy),
+                snapshot_action("tank/b", "autosnap_b_hourly", &policy),
+            ],
+            prunes: vec![prune_fixture(&script, policy, 1)],
+            ..Plan::default()
+        };
+        let report = execute(&plan, &settings, false, false).unwrap();
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("outcome unknown"));
+        assert_eq!(fs::read_to_string(log).unwrap(), "attempt\n");
     }
 
     #[test]
@@ -1081,13 +1240,13 @@ mod tests {
             ),
         );
         let settings = Settings {
-            zfs_command: script,
+            zfs_command: script.clone(),
             ..Settings::default()
         };
         let policy = Policy {
             // Refuse to prune "a"; allow everything else.
             pre_pruning_script: shell_hook(
-                "[ \"$ZSNAP_SNAPNAME\" != autosnap_a_hourly ]".to_owned(),
+                "[ \"$ZSNAP_SNAPNAME\" != autosnap_2020-01-01_00:00:00_hourly ]".to_owned(),
             ),
             pruning_script: shell_hook(format!(
                 "echo \"$ZSNAP_SCRIPT $ZSNAP_TARGET@$ZSNAP_SNAPNAME\" >> '{}'",
@@ -1096,30 +1255,22 @@ mod tests {
             ..Policy::default()
         };
         let plan = Plan {
-            prunes: vec![PruneAction {
-                pool: "tank".to_owned(),
-                dataset: "tank/data".to_owned(),
-                names: vec![
-                    "autosnap_a_hourly".to_owned(),
-                    "autosnap_b_hourly".to_owned(),
-                ],
-                policy,
-            }],
+            prunes: vec![prune_fixture(&script, policy, 2)],
             ..Plan::default()
         };
         let report = execute(&plan, &settings, false, false).unwrap();
         assert_eq!(report.snapshots_pruned, 1);
         assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
         assert!(report.errors.iter().any(|error| {
-            error.contains("pre-pruning hook failed for tank/data@autosnap_a_hourly; prune skipped")
+            error.contains("pre-pruning hook failed for tank/data@autosnap_2020-01-01_00:00:00_hourly; prune skipped")
         }));
         assert_eq!(
             fs::read_to_string(zfs_log).unwrap(),
-            "destroy tank/data@autosnap_b_hourly\n"
+            "destroy tank/data@autosnap_2020-01-02_00:00:00_hourly\n"
         );
         assert_eq!(
             fs::read_to_string(hook_log).unwrap(),
-            "prune tank/data@autosnap_b_hourly\n"
+            "prune tank/data@autosnap_2020-01-02_00:00:00_hourly\n"
         );
     }
 
@@ -1149,6 +1300,7 @@ mod tests {
                     pool: "tank".to_owned(),
                     dataset: "tank/data".to_owned(),
                     recursive: false,
+                    descendants: 0,
                     names: vec!["autosnap_tank_hourly".to_owned()],
                     kinds: vec![],
                     policy: policy.clone(),
@@ -1157,6 +1309,7 @@ mod tests {
                     pool: "backup".to_owned(),
                     dataset: "backup/data".to_owned(),
                     recursive: false,
+                    descendants: 0,
                     names: vec!["autosnap_backup_hourly".to_owned()],
                     kinds: vec![],
                     policy,

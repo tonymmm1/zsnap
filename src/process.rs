@@ -1,5 +1,7 @@
 use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,9 @@ pub(crate) fn wait_with_timeout(
     let Some(timeout) = timeout else {
         return child.wait().map(Some);
     };
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("timeout is too large"))?;
     let mut pause = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -46,33 +50,55 @@ pub(crate) fn output_with_timeout(
     command: &mut Command,
     timeout: Option<Duration>,
 ) -> io::Result<Option<Output>> {
+    let start = Instant::now();
     let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    // Detached readers: after a timeout an unkillable child still holds the pipes
-    // open, so these threads must not be joined in that case.
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let Some(status) = wait_with_timeout(&mut child, timeout)? else {
-        return Ok(None);
-    };
-    Ok(Some(Output {
-        status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    }))
+    // Collect both streams before reaping the group leader. A wrapper may
+    // exit first while its descendants still hold pipes open.
+    let remaining = || timeout.map(|limit| limit.saturating_sub(start.elapsed()));
+    let streams = (|| -> io::Result<_> {
+        let stdout = drain(child.stdout.take().unwrap())?;
+        let stderr = drain(child.stderr.take().unwrap())?;
+        let receive = |rx: mpsc::Receiver<io::Result<Vec<u8>>>| match remaining() {
+            Some(limit) => match rx.recv_timeout(limit) {
+                Ok(bytes) => bytes.map(Some),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(_) => Err(io::Error::other("ZFS output reader stopped")),
+            },
+            None => rx.recv().map_err(io::Error::other)?.map(Some),
+        };
+        let Some(stdout) = receive(stdout)? else {
+            return Ok(None);
+        };
+        Ok(receive(stderr)?.map(|stderr| (stdout, stderr)))
+    })();
+    match streams {
+        Ok(Some((stdout, stderr))) => Ok(wait_with_timeout(&mut child, remaining())?.map(
+            |status| Output {
+                status,
+                stdout,
+                stderr,
+            },
+        )),
+        other => {
+            kill_tree(&mut child);
+            let _ = wait_with_timeout(&mut child, Some(Duration::ZERO));
+            other.map(|_| None)
+        }
+    }
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
+fn drain<R: Read + Send + 'static>(mut pipe: R) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
         let mut buffer = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    })
+        let _ = sender.send(pipe.read_to_end(&mut buffer).map(|_| buffer));
+    })?;
+    Ok(receiver)
 }
 
 fn kill_tree(child: &mut Child) {
@@ -93,6 +119,18 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn deadline_covers_pipes_held_by_descendants_after_wrapper_exits() {
+        let started = Instant::now();
+        let result = output_with_timeout(
+            Command::new("/bin/sh").args(["-c", "sleep 5 & exit 0"]),
+            Some(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn captures_output_and_status_of_a_finished_command() {

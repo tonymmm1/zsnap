@@ -35,8 +35,9 @@ proposed deletion, and test against a disposable ZFS pool.
 - Retains at least the configured number of each snapshot class and only removes
   snapshots older than that class's retention window.
 - Runs different zpools concurrently, with a configurable concurrency cap.
-- Sends bounded-parallel failure/success notifications to Flock, Discord, and
-  Slack incoming webhooks.
+- Checks recovery point freshness and the time of the last successful run.
+- Sends failure, recovery, success and daily notifications to Flock, Discord,
+  and Slack incoming webhooks.
 - Supports pre/post snapshot and pruning hooks with timeouts and Sanoid-compatible
   environment aliases.
 - Provides text or JSON plans, non-mutating dry runs, and a process-wide lock.
@@ -47,22 +48,18 @@ proposed deletion, and test against a disposable ZFS pool.
 
 ## Why it is efficient
 
-`zsnap` discovers datasets and pool capacity once per invocation, and limits its
-single snapshot scan to pools referenced by the configuration rather than repeatedly
-querying ZFS per dataset or scanning unrelated pools. It then builds the entire plan
-in memory. For execution it:
+`zsnap` discovers, plans and executes independently for each configured pool.
+The pool concurrency cap covers all three phases. Each worker scans only its
+configured roots and rechecks each proposed deletion batch just before executing it.
 
-1. assigns one independent worker to each zpool;
-2. combines unhooked snapshots from the same pool into bounded, atomic multi-dataset
-   `zfs snapshot` calls, with separate rounds when one dataset has several due
-   schedule classes;
-3. combines snapshot deletions for each dataset with ZFS's comma-list syntax; and
-4. serializes commands within a pool by default, avoiding extra queueing and disk
-   contention on the same vdevs.
+Each worker batches unhooked snapshots into atomic multi-dataset `zfs snapshot`
+calls. A dataset with several due schedule classes gets a separate round for
+each class. Workers group deletions per dataset with ZFS's comma-list syntax
+and serialize commands within each pool.
 
-A multi-dataset `zfs snapshot` is all-or-nothing, so when a batch fails zsnap
-retries its targets one at a time: a single dataset that cannot be snapshotted (for
-example a `refreservation` without enough free space) costs only its own snapshot.
+If ZFS reports a failed snapshot batch, zsnap retries the targets individually.
+This isolates errors such as insufficient space for a `refreservation`. If a
+timeout or signal interrupts ZFS, the worker stops without retrying.
 
 Hooks require dataset-specific ordering, so a dataset with hooks is automatically
 removed from batching. `max_parallel_pools = 0` means all pools may run at once;
@@ -132,8 +129,17 @@ retention window; zsnap never uses deferred destroy to work around those protect
 The marker belongs on snapshots only. ZFS snapshots inherit user properties from
 their dataset, so `zfs set org.zsnap:managed=yes pool/dataset` would make every
 unmarked snapshot beneath it look zsnap-managed. zsnap checks for this during
-discovery and refuses to plan or mutate anything until the property is cleared with
+discovery and skips the affected pool until the property is cleared with
 `zfs inherit org.zsnap:managed pool/dataset`.
+
+Deletion requires the exact marker value `yes`. Earlier aliases such as `1`,
+`true` and `on` produce a warning and are left alone. After any pre-pruning hook,
+zsnap queries the dataset again with `zfs get`. It checks the snapshot GUID,
+ownership, holds, clones, age and remaining count. Local and received markers
+are eligible, preserving retention of managed replicas. Inherited or ambiguous
+ownership blocks deletion. A change rejects the affected batch. These checks
+narrow the race with other administrators. A concurrent change between the final
+read and the name-based delete is still possible.
 
 Every generated `zfs destroy` command is checked again at the execution boundary.
 Only strict `dataset@snapshot[,snapshot...]` targets without flags are permitted;
@@ -147,11 +153,13 @@ Additional guardrails:
 
 - `plan` and `--dry-run` never mutate ZFS or execute hooks.
 - A locked run covers discovery, planning, snapshotting, and pruning.
-- A failed snapshot or snapshot hook is reported as an error but does not stop
-  pruning. Retention never drops below its configured count, and on a full pool
-  pruning is what frees the space snapshots need to succeed again.
-- Every `zfs` and `zpool` invocation is bounded by `settings.zfs_timeout`, so a
-  hung command ends the run with a failure notification instead of blocking it.
+- An ordinary snapshot error such as insufficient space still allows safe pruning.
+  A ZFS timeout leaves the outcome uncertain, so further work on that pool stops.
+  The deadline covers output pipes and is shared by all snapshots in a hook group.
+  The post hook runs promptly after a timeout when the pre hook succeeded. Use
+  independent thaw protection for freezes that must also survive process death.
+- A compatible creation time over 60 seconds in the future reports a failure.
+  The affected class can still create snapshots and its pruning is suspended.
 - A retention value is both an approximate age window and a minimum count. For
   example, `daily = 30` only prunes a daily older than 30 days when more than 30
   dailies exist.
@@ -214,11 +222,14 @@ is tracked or copied into this repository**.
 make benchmark
 ```
 
-Git, working OpenZFS commands, root access, and Sanoid's `Config::IniFiles` and
+Git, `jq`, working OpenZFS commands, root access, and Sanoid's `Config::IniFiles` and
 `Capture::Tiny` Perl modules are benchmark-only prerequisites. zsnap's runtime
 remains a single executable.
 
-### Latest synthetic results
+### Historical sparse-pool results for zsnap 0.1.0
+
+These measurements predate per-pool discovery and the extra property check
+before every delete batch. Rerun the benchmark to measure current pruning costs.
 
 This run used ZFS 2.4.4, three sparse 512 MiB pools on btrfs, 39 nested managed
 datasets, one warm-up, and five trials per scenario. Sanoid development was
@@ -317,6 +328,30 @@ sudo zsnap plan
 sudo make enable
 systemctl list-timers zsnap.timer
 ```
+
+### Independent health checks
+
+After a successful full `zsnap run`, use `zsnap health --json` to verify the
+run heartbeat and see each enabled schedule's latest live recovery point. The
+default grace period is 2,400 seconds. The check requires a complete run within
+that window and a compatible snapshot since each schedule's most recent boundary
+as of 2,400 seconds ago, including each descendant of a recursive snapshot root.
+Clock checks follow the same scope. A future timestamp on an excluded child
+or a disabled schedule does not trigger a health alert.
+Adjust `--grace-seconds` for the actual timer interval and expected run duration.
+Health probes cap each ZFS command at 60 seconds.
+
+The optional `zsnap-health.timer` runs a separate service at minutes 07, 22, 37
+and 52. Enable it with `sudo systemctl enable --now zsnap-health.timer` when
+ready. A missing or invalid main config makes the check fail. To send alerts
+even if that file cannot be parsed, configure the health service to add
+`--notify-config /etc/zsnap/monitor.toml`. This separate file needs
+`version = 1` and a valid notifications section. The monitor uses its own
+`settings.cache_file` (default `/var/lib/zsnap/zsnap.cache`) to locate alert
+history across failures and repairs. Enable `persist_failures` in the monitor
+file to retry undelivered alerts. The run heartbeat still comes from the main
+config. Monitor the host and health job externally for failures that prevent
+either from running.
 
 `./install.sh --static` builds and installs a musl-linked static binary and asks
 rustup to add the current architecture's musl target.
@@ -450,6 +485,13 @@ Templates listed in `use_templates` are applied left to right; later values win.
 An explicit child starts from its inherited recursive policy, then applies its
 templates and policy values written directly in that dataset section.
 
+Dataset sections are required by default. If a required name disappears, healthy
+work continues, the command fails, the last good reporting cache is preserved
+and failure subscribers are notified. Set `optional = true` on an intentionally
+offline dataset section to allow its absence. Plans and dry runs show missing
+names as warnings. JSON includes `missing_datasets`. `check --probe` checks
+all required names. Recursive creation counts include discovered descendants.
+
 ### Notifications
 
 Notifications are optional. Webhooks default to failure-only; add `"success"`
@@ -470,6 +512,7 @@ timeout_seconds = 10
 max_attempts = 3
 retry_backoff_milliseconds = 500
 fail_on_error = false
+persist_failures = false
 
 [[notifications.webhooks]]
 name = "storage-flock"
@@ -494,6 +537,27 @@ Each webhook is independent. `max_parallel` bounds simultaneous requests;
 timeouts are per attempt; and transient network errors, HTTP 408/425/429, and 5xx
 responses are retried with exponential backoff capped at 30 seconds. Delivery
 failures go to stderr but do not mask the ZFS result unless `fail_on_error = true`.
+
+Discord requests include `wait=true` and preserve other query parameters.
+Rate-limit responses honor numeric `Retry-After` and Discord's `retry_after`.
+Delays above 30 seconds end the current delivery attempt. A successful retry
+clears the earlier error.
+
+For incident alerts and a daily summary use `events = ["failure", "recovery", "daily"]`.
+Recovery follows a failed invocation of the same command. Daily summaries use
+the first successful full run of the local day and report pool fill levels,
+snapshot totals and the latest managed recovery point. Recovery takes precedence.
+These subscriptions are optional.
+
+Set `persist_failures = true` to retry undelivered failures and recoveries on
+later invocations of the same command. One pending message per webhook name,
+kind and command is retained for up to 24 hours or eight failed deliveries.
+Repeated failures replace the diagnostic. Delivery history is stored beside
+the cache in mode-0600 files. It can contain rendered error details. Keep webhook
+names unique and stable. The default remains in-process retries only.
+Policy validation failures use the same delivery history when the notification
+settings and state paths are valid. If the history path conflicts with a run
+lock or is unavailable, zsnap warns and attempts direct delivery.
 
 Webhook URLs are bearer secrets. The installer creates the TOML configuration and
 `/etc/zsnap/webhooks.env` with mode `0600`. Direct `url` values are supported, but
@@ -549,7 +613,9 @@ collision. A configured civil time skipped by a forward clock transition is move
 forward by the size of that gap. Retention ages always use real elapsed time.
 
 Setting a retention class to `0` disables new snapshots of that class and prunes
-all owned snapshots in that class when `autoprune = true`. `prune_defer = 70`
+all eligible snapshots in that class when `autoprune = true`. Plans identify
+these classes under `zero_retention`. Use `autoprune = false` to pause deletion.
+`prune_defer = 70`
 defers pruning while pool capacity is below 70 percent.
 
 ### Hooks
@@ -598,6 +664,9 @@ sudo zsnap info
 # Force a live inventory scan and atomically replace the cache.
 sudo zsnap status --refresh
 
+# Check last successful run and live recovery points for each enabled schedule.
+sudo zsnap health --json
+
 # Exercise the exact executor path without mutation or hooks.
 sudo zsnap run --dry-run --verbose
 
@@ -637,6 +706,8 @@ rename so readers never observe a partial document.
 The cache is deliberately reporting-only and scoped to configured roots plus their
 descendants. It stores counts, not a snapshot payload, and is never read by the
 planner or pruner. Live ZFS state remains the authority for every mutation.
+Only a complete successful `run` updates the separate `.last-run` heartbeat.
+Neither `status --refresh` nor a single-phase command advances it.
 
 `check` is the configuration linter. It validates TOML values and the dataset-header
 shorthand, rejects unknown keys, and verifies value bounds, template references,

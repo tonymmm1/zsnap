@@ -15,6 +15,8 @@ use crate::config::{
     validate_webhook_url,
 };
 use crate::parallel::map_bounded;
+mod history;
+pub use history::deliver_run;
 
 const MAX_MESSAGE_CHARACTERS: usize = 1_900;
 const MAX_DETAIL_CHARACTERS: usize = 500;
@@ -117,6 +119,8 @@ pub struct NotificationDelivery {
     pub kind: String,
     pub attempts: u32,
     pub error: Option<String>,
+    #[serde(skip)]
+    retry_after: Option<Duration>,
 }
 
 /// Return the conventional webhook environment file next to a zsnap config.
@@ -138,13 +142,26 @@ pub fn deliver_with_environment_file(
     notice: &Notice,
     environment_file: &Path,
 ) -> Result<NotificationReport> {
-    let file_environment = load_environment_file(environment_file)?;
+    let needs_file = config.enabled
+        && config.webhooks.iter().any(|hook| {
+            hook.enabled
+                && subscribes(hook, event)
+                && hook
+                    .url_env
+                    .as_ref()
+                    .is_some_and(|key| env::var_os(key).is_none())
+        });
+    let file_environment = if needs_file {
+        load_environment_file(environment_file)
+    } else {
+        Ok(WebhookEnvironment::new())
+    };
     deliver_with_policy(
         config,
         event,
         notice,
         TransportPolicy::HttpsOnly,
-        &file_environment,
+        file_environment.as_ref(),
     )
 }
 
@@ -153,17 +170,27 @@ fn deliver_with_policy(
     event: DeliveryEvent,
     notice: &Notice,
     transport_policy: TransportPolicy,
-    file_environment: &WebhookEnvironment,
+    file_environment: Result<&WebhookEnvironment, &anyhow::Error>,
 ) -> Result<NotificationReport> {
     let selected: Vec<_> = if config.enabled {
         config
             .webhooks
             .iter()
             .filter(|webhook| webhook.enabled && subscribes(webhook, event))
+            .map(|hook| (hook, render(hook.kind, event, notice)))
             .collect()
     } else {
         Vec::new()
     };
+    send_messages(config, transport_policy, file_environment, selected)
+}
+
+fn send_messages(
+    config: &Notifications,
+    transport_policy: TransportPolicy,
+    file_environment: Result<&WebhookEnvironment, &anyhow::Error>,
+    selected: Vec<(&WebhookConfig, String)>,
+) -> Result<NotificationReport> {
     let skipped = config.webhooks.len().saturating_sub(selected.len());
     if selected.is_empty() {
         return Ok(NotificationReport {
@@ -185,21 +212,27 @@ fn deliver_with_policy(
         )
         .timeout_global(Some(Duration::from_secs(config.timeout_seconds)))
         .https_only(transport_policy.https_only())
+        .http_status_as_error(false)
         .max_redirects(3)
         .user_agent(format!("zsnap/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
 
-    let mut deliveries = map_bounded(selected, config.max_parallel, "zsnap-webhook", |webhook| {
-        deliver_one(
-            &agent,
-            config,
-            webhook,
-            &render(webhook.kind, event, notice),
-            transport_policy,
-            file_environment,
-        )
-    })
+    let mut deliveries = map_bounded(
+        selected,
+        config.max_parallel,
+        "zsnap-webhook",
+        |(webhook, message)| {
+            deliver_one(
+                &agent,
+                config,
+                webhook,
+                &message,
+                transport_policy,
+                file_environment,
+            )
+        },
+    )
     .context("failed to create the webhook delivery thread set")?;
     deliveries.sort_by(|left, right| left.target.cmp(&right.target));
     let delivered = deliveries
@@ -247,13 +280,14 @@ fn deliver_one(
     webhook: &WebhookConfig,
     message: &str,
     transport_policy: TransportPolicy,
-    file_environment: &WebhookEnvironment,
+    file_environment: Result<&WebhookEnvironment, &anyhow::Error>,
 ) -> NotificationDelivery {
     let mut delivery = NotificationDelivery {
         target: webhook.name.clone(),
         kind: webhook.kind.to_string(),
         attempts: 0,
         error: None,
+        retry_after: None,
     };
     let url = match resolve_url(webhook, transport_policy, file_environment) {
         Ok(url) => url,
@@ -262,33 +296,75 @@ fn deliver_one(
             return delivery;
         }
     };
+    let url = if webhook.kind == WebhookKind::Discord {
+        confirmed_url(&url)
+    } else {
+        url
+    };
     let body = payload(webhook.kind, message);
 
     for attempt in 1..=config.max_attempts {
         delivery.attempts = attempt;
-        match agent
+        let (error, retry_after) = match agent
             .post(&url)
             .header("Content-Type", "application/json")
             .send(&body)
         {
-            Ok(_) => return delivery,
-            Err(error) => {
-                let retry = is_retryable(&error) && attempt < config.max_attempts;
-                delivery.error = Some(describe_error(&error, &url));
-                if !retry {
-                    break;
-                }
-                let multiplier = 1_u64 << (attempt - 1).min(10);
-                thread::sleep(Duration::from_millis(
-                    config
-                        .retry_backoff_milliseconds
-                        .saturating_mul(multiplier)
-                        .min(MAX_RETRY_DELAY_MILLISECONDS),
-                ));
+            Ok(response) if response.status().is_success() => return delivery,
+            Ok(mut response) => {
+                let code = response.status().as_u16();
+                let retry_after = if code == 429 || code == 503 {
+                    response
+                        .headers()
+                        .get("Retry-After")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+                        .or_else(|| {
+                            if code != 429 || webhook.kind != WebhookKind::Discord {
+                                return None;
+                            }
+                            let bytes = response
+                                .body_mut()
+                                .with_config()
+                                .limit(8192)
+                                .read_to_vec()
+                                .ok()?;
+                            let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+                            Duration::try_from_secs_f64(body.get("retry_after")?.as_f64()?).ok()
+                        })
+                } else {
+                    None
+                };
+                (ureq::Error::StatusCode(code), retry_after)
             }
+            Err(error) => (error, None),
+        };
+        let cap = Duration::from_millis(MAX_RETRY_DELAY_MILLISECONDS);
+        if !is_retryable(&error)
+            || attempt == config.max_attempts
+            || retry_after.is_some_and(|delay| delay > cap)
+        {
+            delivery.error = Some(describe_error(&error, &url));
+            delivery.retry_after = retry_after;
+            break;
         }
+        let backoff = config
+            .retry_backoff_milliseconds
+            .saturating_mul(1_u64 << (attempt - 1).min(10));
+        thread::sleep(retry_after.unwrap_or_else(|| Duration::from_millis(backoff).min(cap)));
     }
     delivery
+}
+
+fn confirmed_url(url: &str) -> String {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut params: Vec<_> = query
+        .split('&')
+        .filter(|part| !part.is_empty() && part.split('=').next() != Some("wait"))
+        .collect();
+    params.push("wait=true");
+    format!("{base}?{}", params.join("&"))
 }
 
 fn payload(kind: WebhookKind, message: &str) -> String {
@@ -443,7 +519,7 @@ fn render(kind: WebhookKind, event: DeliveryEvent, notice: &Notice) -> String {
 fn resolve_url(
     webhook: &WebhookConfig,
     transport_policy: TransportPolicy,
-    file_environment: &WebhookEnvironment,
+    file_environment: Result<&WebhookEnvironment, &anyhow::Error>,
 ) -> std::result::Result<String, String> {
     let url = if let Some(url) = &webhook.url {
         url.expose().to_owned()
@@ -451,6 +527,7 @@ fn resolve_url(
         match env::var(variable) {
             Ok(value) => value,
             Err(env::VarError::NotPresent) => file_environment
+                .map_err(|e| format!("{e:#}"))?
                 .get(variable)
                 .cloned()
                 .ok_or_else(|| format!("environment variable {variable} is not set"))?,
@@ -797,7 +874,7 @@ mod tests {
             DeliveryEvent::Failure,
             &Notice::default(),
             TransportPolicy::TestHttp,
-            &WebhookEnvironment::new(),
+            Ok(&WebhookEnvironment::new()),
         )
         .unwrap();
         server.join().unwrap();
@@ -838,7 +915,7 @@ mod tests {
             "https://example.invalid/from-file".to_owned(),
         )]);
 
-        let resolved = resolve_url(&target, TransportPolicy::HttpsOnly, &environment).unwrap();
+        let resolved = resolve_url(&target, TransportPolicy::HttpsOnly, Ok(&environment)).unwrap();
         assert_eq!(resolved, "https://example.invalid/from-file");
     }
 
@@ -851,5 +928,108 @@ mod tests {
         let error = load_environment_file(&path).unwrap_err().to_string();
         assert!(error.contains("line 1"));
         assert!(!error.contains("do-not-print"));
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use crate::config::SecretString;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    fn scripted_delivery(statuses: &'static [u16], delay: &'static str) -> NotificationReport {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let start = Instant::now();
+            for code in statuses {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(5) =>
+                        {
+                            thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(e) => panic!("no request: {e}"),
+                    }
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(
+                    line.starts_with("POST /hook?thread_id=4&wait=true "),
+                    "{line}"
+                );
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(socket,"HTTP/1.1 {code} Mock\r\nRetry-After: {delay}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let config = Notifications {
+            max_attempts: 2,
+            retry_backoff_milliseconds: 0,
+            timeout_seconds: 2,
+            webhooks: vec![WebhookConfig {
+                name: "test".into(),
+                kind: WebhookKind::Discord,
+                enabled: true,
+                events: vec![WebhookEvent::Failure],
+                url_env: None,
+                url: Some(SecretString::new(format!(
+                    "http://{address}/hook?wait=false&thread_id=4"
+                ))),
+            }],
+            ..Notifications::default()
+        };
+        let result = deliver_with_policy(
+            &config,
+            DeliveryEvent::Failure,
+            &Notice::default(),
+            TransportPolicy::TestHttp,
+            Ok(&WebhookEnvironment::new()),
+        )
+        .unwrap();
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn retry_reports_only_the_final_status_and_obeys_server_delay() {
+        let started = Instant::now();
+        let report = scripted_delivery(&[429, 204], "0.12");
+        assert!(started.elapsed() >= Duration::from_millis(120));
+        assert_eq!(report.delivered, 1);
+        assert_eq!(report.deliveries[0].attempts, 2);
+        assert!(report.succeeded());
+        assert!(scripted_delivery(&[503, 200], "0").succeeded());
+        assert_eq!(scripted_delivery(&[400], "0").deliveries[0].attempts, 1);
+        assert_eq!(scripted_delivery(&[429], "60").deliveries[0].attempts, 1);
+        let exhausted = scripted_delivery(&[503, 502], "0");
+        assert_eq!(exhausted.failed(), 1);
+        assert!(
+            exhausted.deliveries[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("502")
+        );
     }
 }

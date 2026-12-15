@@ -6,6 +6,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   # and the replacement package's post-install hook keeps the timer active.
   if [ ! -e /usr/lib/systemd/system/zsnap.timer ]; then
     systemctl disable --now zsnap.timer >/dev/null 2>&1 || :
+    systemctl disable --now zsnap-health.timer >/dev/null 2>&1 || :
   fi
   systemctl daemon-reload >/dev/null 2>&1 || :
 fi
